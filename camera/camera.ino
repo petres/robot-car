@@ -3,10 +3,12 @@
  * - camera web server (app_httpd.cpp): stream on :81, settings/status/update on :80
  * - relay (port 100): passes {...} messages between one TCP client and the UNO
  *   (Serial2, 9600 baud) and keeps a heartbeat with the client
+ * - UNO flashing over Wi-Fi (uno_flash.cpp, port 102)
  */
 #include "CameraWebServer_AP.h"
 #include <WiFi.h>
 #include "esp_camera.h"
+#include "uno_flash.h"
 
 #define RXD2 33
 #define TXD2 4
@@ -32,7 +34,7 @@ static void relay(WiFiClient &client)
   bool heartbeat_seen = false;
   bool in_message = false;
   unsigned long heartbeat_time = millis();
-  while (client.connected())
+  while (client.connected() && !unoflash::requested())
   {
     if (client.available())
     {
@@ -88,17 +90,20 @@ static void relay(WiFiClient &client)
 void setup()
 {
   Serial.begin(9600);
+  Serial2.setRxBufferSize(4096);  // flashing the UNO reads its flash at 115200 baud: Wi-Fi stalls must not lose bytes
   Serial2.begin(9600, SERIAL_8N1, RXD2, TXD2);
   pinMode(LED_PIN, OUTPUT);
   led(false);
   CameraWebServerAP.CameraWebServer_AP_Init();
   server.begin();
+  unoflash::begin();
   Serial.printf("reset reason: %d\n", (int)esp_reset_reason());
   Serial2.print(STOP); // after a restart the UNO may still be running the last command
 }
 
 void loop()
 {
+  unoflash::run(led);
   WiFiClient client = server.available();
   if (client)
   {

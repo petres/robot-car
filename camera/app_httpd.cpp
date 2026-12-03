@@ -21,6 +21,7 @@
 #include <WiFi.h>
 #include "esp_system.h"
 #include "wifi_secrets.h"
+#include "uno_flash.h"
 
 typedef struct
 {
@@ -470,6 +471,29 @@ static esp_err_t update_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
+// UNO flashing over Wi-Fi (uno_flash.h): POST with the OTA token starts a session, GET shows its state
+static esp_err_t uno_flash_handler(httpd_req_t *req)
+{
+    if (req->method == HTTP_POST)
+    {
+        char token[80] = {0};
+        if (httpd_req_get_hdr_value_str(req, "X-OTA-Token", token, sizeof(token)) != ESP_OK || strcmp(token, OTA_TOKEN) != 0)
+        {
+            httpd_resp_set_status(req, "403 Forbidden");
+            return httpd_resp_sendstr(req, "forbidden\n");
+        }
+        if (!unoflash::arm())
+        {
+            httpd_resp_set_status(req, "409 Conflict");
+        }
+    }
+    char json[512];
+    unoflash::describe(json, sizeof(json));
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(req, json);
+}
+
 void startCameraServer()
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
@@ -511,6 +535,18 @@ void startCameraServer()
         .handler = update_handler,
         .user_ctx = NULL};
 
+    httpd_uri_t uno_flash_get_uri = {
+        .uri = "/uno-flash",
+        .method = HTTP_GET,
+        .handler = uno_flash_handler,
+        .user_ctx = NULL};
+
+    httpd_uri_t uno_flash_post_uri = {
+        .uri = "/uno-flash",
+        .method = HTTP_POST,
+        .handler = uno_flash_handler,
+        .user_ctx = NULL};
+
     ra_filter_init(&ra_filter, 20);
     Serial.printf("Starting web server on port: '%d'\n", config.server_port);
     if (httpd_start(&camera_httpd, &config) == ESP_OK)
@@ -520,6 +556,8 @@ void startCameraServer()
         httpd_register_uri_handler(camera_httpd, &status_uri);
         httpd_register_uri_handler(camera_httpd, &capture_uri);
         httpd_register_uri_handler(camera_httpd, &update_uri);
+        httpd_register_uri_handler(camera_httpd, &uno_flash_get_uri);
+        httpd_register_uri_handler(camera_httpd, &uno_flash_post_uri);
     }
     config.server_port += 1; //视频流端口
     config.ctrl_port += 1;
