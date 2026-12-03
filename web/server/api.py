@@ -45,6 +45,7 @@ camera = Camera(
     f"http://{config['host']}:{stream_config.get('port', 81)}/{stream_config.get('path', 'stream')}",
     control_url=f"http://{config['host']}:{stream_config.get('control_port', 80)}/control",
     rotate180=stream_config.get('rotate180', False),
+    controls=stream_config.get('controls'),
 )
 
 

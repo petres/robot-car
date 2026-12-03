@@ -54,10 +54,11 @@ def parse_part(buf, boundary):
 
 
 class Camera:
-    def __init__(self, url, control_url=None, rotate180=False, connect_timeout=3.0, read_timeout=5.0):
+    def __init__(self, url, control_url=None, rotate180=False, controls=None, connect_timeout=3.0, read_timeout=5.0):
         self.url = url
         self.control_url = control_url
         self.rotate180 = rotate180
+        self.controls = dict(controls or {})  # sensor settings for /control, e.g. {"gainceiling": 4}
         self.timeout = (connect_timeout, read_timeout)
 
         self.dummy = read_dummy()
@@ -118,8 +119,7 @@ class Camera:
             self._thread = threading.Thread(target=self._recv_loop, args=(response, boundary, stop),
                                             name='camera-recv', daemon=True)
             self._thread.start()
-        if self.rotate180:
-            self._set_rotation()
+        self._apply_controls()
 
     def board_status(self):
         """Reset reason, uptime, Wi-Fi signal and TX power of the camera board (its /status on port 80)."""
@@ -134,13 +134,16 @@ class Camera:
             raise ConnectionError(f'camera board {url}: {e}') from e
         return {k: data.get(k) for k in ('reset_reason', 'uptime_s', 'rssi', 'tx_power_dbm')}
 
-    def _set_rotation(self):
-        """Rotate the picture by 180° on the camera (vertical + horizontal flip)."""
+    def _apply_controls(self):
+        """Rotation by 180° (vertical + horizontal flip) and the configured sensor settings, sent to the
+        camera on each connect (it forgets them when it restarts)."""
+        settings = {'vflip': 1, 'hmirror': 1} if self.rotate180 else {}
+        settings.update(self.controls)
         if not self.control_url:
             return
-        for var in ('vflip', 'hmirror'):
+        for var, val in settings.items():
             try:
-                r = requests.get(self.control_url, params={'var': var, 'val': 1}, timeout=2)
+                r = requests.get(self.control_url, params={'var': var, 'val': val}, timeout=2)
                 if r.status_code != 200:
                     logger.warning('setting %s failed: HTTP %s', var, r.status_code)
             except requests.RequestException as e:

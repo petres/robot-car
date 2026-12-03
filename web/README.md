@@ -29,6 +29,7 @@ pixi run front                      # frontend on :8000, proxies /api to :8888
 | `stream.port`, `stream.path` | MJPEG stream (81, `stream`) |
 | `stream.control_port` | camera settings endpoint `/control` (80) |
 | `stream.rotate180` | flip the picture on the camera after connecting (car mount is upside down) |
+| `stream.controls` | more camera settings sent after connecting, e.g. `{"gainceiling": 4, "aec2": 1}` for dark rooms (names as in the ESP32's `/control`: `gainceiling` 0..6, `aec2` night exposure, `ae_level` -2..2, `brightness` -2..2, `quality`, `framesize`) |
 | `servo` | the car has a camera servo: servo buttons and keys on the page, `/look` in the simple API (false) |
 | `deadman_ms` | stop the car when the browser that drives it has not pinged for this long (1000) |
 | `log_level`, `log_dir` | log file `robot-car.log` (rotated, 3 × 1 MB), default dir `instance/` |
@@ -80,9 +81,13 @@ stack: python, flask
 
 ### simple API for scripts and LLM agents
 
-`server/simple.py`: plain GET calls `/photo` (fresh JPEG), `/move?dir=…&ms=…&speed=…` (drive for a
-while with soft start, then stop), `/stop` and, with config `servo`, `/look?angle=…`; they connect by
-themselves. Documentation for the agent: [API.md](API.md), also served at `/` of the backend.
+`server/simple.py`: plain GET calls `/photo` (fresh JPEG, taken after the car has rested 0.7 s),
+`/move?dir=…&ms=…&speed=…` (drive for a while with soft start, then stop; ends early with
+`blocked: true` when the UNO reports a bump), `/turn?dir=left&deg=90` (turn by the gyro, UNO command
+`N:120`, answers with the measured angle), `photo=1` on both (link to a sharp photo under `/shots/`),
+`/scan?n=8` (photos all around), `/stop` and, with config `servo`, `/look?angle=…`. They connect by
+themselves and retry for 10 s (camera board restarting after a brownout); answers carry the gyro
+heading (`heading_deg`, also in `/status`). Documentation for the agent: [API.md](API.md), also served at `/` of the backend.
 
 ### safety
 

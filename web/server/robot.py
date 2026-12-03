@@ -18,8 +18,10 @@ logger = logging.getLogger('robot')
 HEARTBEAT = '{Heartbeat}'
 STOP = '{"N":100}'  # firmware: clear all functions, standby
 VOLTAGE_PREFIX = '{V_'  # our UNO firmware answers each heartbeat with the battery voltage: {V_7.62}
+HEADING_PREFIX = '{Y_'  # ... and the gyro heading, degrees clockwise 0..359: {Y_270}
+BLOCKED = '{blocked}'   # the UNO stopped by itself: it bumped into something
 
-MOVING_COMMANDS = {1, 2, 3, 4, 101, 102}  # motor control, car control, mode switch, rocker
+MOVING_COMMANDS = {1, 2, 3, 4, 102, 120}  # motor control, car control, rocker, turn by an angle
 STOPPING_COMMANDS = {100, 110}
 ROCKER_STOP = 9
 
@@ -102,6 +104,9 @@ class Robot:
         self.received = deque(maxlen=50)
         self.deadman_stops = 0
         self._battery = None  # (volts, monotonic time)
+        self._heading = None  # (degrees, monotonic time)
+        self._heading_cond = threading.Condition()
+        self.stopped_at = 0.0  # monotonic time the car was last told to stop (or stopped by itself)
 
     # -- state ------------------------------------------------------------
 
@@ -122,12 +127,35 @@ class Robot:
             'moving': self._moving,
             'deadman_stops': self.deadman_stops,
             'battery_v': self.battery_voltage(),
+            'heading_deg': self.heading(),
         }
 
     def battery_voltage(self):
         """Latest battery voltage reported by the UNO (None if none in the last 5 s)."""
         b = self._battery
         return b[0] if b is not None and time.monotonic() - b[1] < 5 else None
+
+    def heading(self):
+        """Latest gyro heading, degrees clockwise 0..359 (None without gyro or report in the last 5 s)."""
+        h = self._heading
+        return h[0] if h is not None and time.monotonic() - h[1] < 5 else None
+
+    def fresh_heading(self, timeout=0.5):
+        """Ask the UNO for its heading now (it reports it with each heartbeat answer) and wait for it."""
+        asked = time.monotonic()
+        try:
+            self._send_q.put(HEARTBEAT)
+        except Exception:
+            return self.heading()
+        with self._heading_cond:
+            self._heading_cond.wait_for(lambda: self._heading is not None and self._heading[1] >= asked, timeout)
+        return self.heading()
+
+    def _set_moving(self, moving):
+        """Call with _state_lock held."""
+        if self._moving and not moving:
+            self.stopped_at = time.monotonic()
+        self._moving = moving
 
     # -- connection -------------------------------------------------------
 
@@ -183,7 +211,7 @@ class Robot:
         self._sock = None
         self._threads = []
         self._last_heartbeat = None
-        self._moving = False
+        self._set_moving(False)
 
     # -- commands from the browser ---------------------------------------
 
@@ -203,7 +231,7 @@ class Robot:
                 self._seq[client] = seq
             self._pings[client] = time.monotonic()
             if moving is not None:
-                self._moving = moving
+                self._set_moving(moving)
                 if moving:
                     self._driver = client
             self._send_q.put(message if message.endswith('\n') else message + '\n')
@@ -222,7 +250,7 @@ class Robot:
             silent = time.monotonic() - last
             if silent <= self.deadman_timeout:
                 return
-            self._moving = False
+            self._set_moving(False)
             self.deadman_stops += 1
             send_q.put(STOP)
         logger.warning('no keepalive from %s for %.1f s while driving: stopping the car', self._driver, silent)
@@ -279,10 +307,23 @@ class Robot:
                         self._battery = (float(m[len(VOLTAGE_PREFIX):-1]), time.monotonic())
                     except ValueError:
                         logger.warning('bad voltage message %s', m)
+                elif m.startswith(HEADING_PREFIX):
+                    try:
+                        heading = (int(m[len(HEADING_PREFIX):-1]), time.monotonic())
+                    except ValueError:
+                        logger.warning('bad heading message %s', m)
+                        continue
+                    with self._heading_cond:
+                        self._heading = heading
+                        self._heading_cond.notify_all()
                 else:
+                    if m == BLOCKED:
+                        logger.warning('the car bumped into something and stopped')
+                        with self._state_lock:
+                            self._set_moving(False)
                     logger.info('received %s', m)
                     self.received.append({'time': time.time(), 'message': m})
         stop.set()
         if self._stop is stop:
             self._last_heartbeat = None
-            self._moving = False
+            self._set_moving(False)

@@ -28,7 +28,8 @@ def check(name, cond, detail=''):
 
 def write_config(port=CAR):
     cfg = {'host': '127.0.0.1', 'api': {'port': port},
-           'stream': {'port': CAM, 'path': 'stream', 'control_port': CTRL, 'rotate180': True},
+           'stream': {'port': CAM, 'path': 'stream', 'control_port': CTRL, 'rotate180': True,
+                      'controls': {'gainceiling': 4}},
            'servo': True, 'deadman_ms': 1000, 'log_dir': HERE, 'log_level': 'INFO'}
     with open(os.path.join(HERE, 'config.json'), 'w') as f:
         json.dump(cfg, f)
@@ -97,6 +98,9 @@ try:
     check('board status passed through', b.get('valid') and b.get('reset_reason') == 'brownout' and b.get('rssi') == -50, b)
     check('board status logged on connect', 'camera board: ' in open(os.path.join(HERE, 'robot-car.log')).read())
     check('camera rotated via /control', 'var=vflip&val=1' in fake_log() and 'var=hmirror&val=1' in fake_log())
+    check('configured camera controls sent', 'var=gainceiling&val=4' in fake_log())
+    check('heading in /status, not listed as received', st.get('heading_deg') == 0
+          and not any(r['message'].startswith('{Y_') for r in st['received']), st.get('heading_deg'))
     check('no early command replayed', '"D2":100' not in fake_log())
 
     # ordering: seq 3 (stop) arrives before seq 2 (move) -> seq 2 dropped
@@ -207,6 +211,71 @@ try:
     r = requests.get(API + '/look', params={'angle': 200}, timeout=5).json()
     check('/look (config servo): servo command, angle clamped', r['angle'] == 180
           and cmds_since(n)[0][1] == {'N': 5, 'D1': 1, 'D2': 180}, r)
+    # /turn: the car turns by the gyro and reports the angle
+    n = fake_log().count(' cmd ')
+    t = time.monotonic()
+    r = requests.get(API + '/turn', params={'dir': 'right', 'deg': 90}, timeout=10).json()
+    dt = time.monotonic() - t
+    c = cmds_since(n)
+    check('/turn: N:120 sent, waits for the car, reports the measured angle', r.get('turned') == 89
+          and c[0][1]['N'] == 120 and {k: c[0][1][k] for k in ('D1', 'D2', 'D3')} == {'D1': 4, 'D2': 90, 'D3': 90}
+          and c[-1][1] == {'N': 102, 'D1': 9, 'D2': 0} and 0.7 < dt < 2, f'{dt:.2f}s {r} {c}')
+    check('/turn: fresh heading in the answer', r.get('heading_deg') == 89 and r.get('blocked') is False, r)
+    r = requests.get(API + '/turn', params={'dir': 'forward'}, timeout=5)
+    check('/turn: only left or right', r.status_code == 400, r.text)
+    stops = status()['deadman_stops']
+    res = {}
+    th = threading.Thread(target=lambda: res.update(r=requests.get(API + '/turn', params={'dir': 'left', 'deg': 360},
+                                                                     timeout=10).json()))
+    t = time.monotonic()
+    th.start()
+    time.sleep(1.5)  # longer than the dead-man timeout
+    busy = requests.get(API + '/move', params={'dir': 'forward'}, timeout=5).status_code
+    requests.get(API + '/stop', timeout=5)
+    th.join()
+    dt = time.monotonic() - t
+    check('/turn: not cut by the dead-man switch, blocks other moves, /stop ends it', status()['deadman_stops'] == stops
+          and busy == 409 and res['r']['interrupted'] and res['r']['turned'] is None and dt < 2, f'{dt:.2f}s {res}')
+    # bumping into something: the car stops by itself and says {blocked}
+    t = time.monotonic()
+    r = requests.get(API + '/move', params={'dir': 'forward', 'ms': 2000, 'speed': 77}, timeout=10).json()
+    dt = time.monotonic() - t
+    check('/move: blocked by a bump, ends early', r.get('blocked') is True and not r['interrupted'] and dt < 1.5,
+          f'{dt:.2f}s {r}')
+    # sharp photos: taken once the car has rested for 0.7 s
+    requests.get(API + '/move', params={'dir': 'forward', 'ms': 100}, timeout=10)
+    t = time.monotonic()
+    r = requests.get(API + '/photo', timeout=10)
+    settled = time.monotonic() - t
+    t = time.monotonic()
+    requests.get(API + '/photo', timeout=10)
+    plain = time.monotonic() - t
+    check('/photo right after a move waits until the car rests', r.ok and settled > 0.6 and plain < 0.6,
+          f'{settled:.2f}s then {plain:.2f}s')
+    r = requests.get(API + '/move', params={'dir': 'forward', 'ms': 100, 'photo': 1}, timeout=10).json()
+    p = requests.get(API + r.get('photo', '/missing'), timeout=5)
+    check('/move?photo=1: link to a photo taken after the move', p.ok and p.content[:2] == b'\xff\xd8'
+          and r['ms'] < 300, r)
+    check('/shots: unknown photo is a 404', requests.get(API + '/shots/99999.jpg', timeout=5).status_code == 404)
+    # look around
+    t = time.monotonic()
+    r = requests.get(API + '/scan', params={'n': 4}, timeout=30).json()
+    dt = time.monotonic() - t
+    ok_photos = all(requests.get(API + x['url'], timeout=5).content[:2] == b'\xff\xd8' for x in r.get('photos', []))
+    check('/scan?n=4: 4 photos, 3 turns aimed at 90/180/270 degrees', [x['turned_deg'] for x in r.get('photos', [])]
+          == [0, 89, 179, 269] and [x['heading_deg'] for x in r['photos']] == [89, 178, 268, 358] and ok_photos,
+          f'{dt:.1f}s {r}')
+    # a brownout: the camera board restarts, car link and camera come back after a few seconds
+    fake.kill()
+    fake.wait()
+    time.sleep(1.5)
+    threading.Timer(3, lambda: globals().update(fake=start_fake(log='fake-restarted.log'))).start()
+    t = time.monotonic()
+    r = requests.get(API + '/photo', timeout=20)
+    dt = time.monotonic() - t
+    check('/photo after a brownout: retries until the camera is back', r.ok and 2.5 < dt < 10, f'{dt:.1f}s {r.status_code}')
+    r = requests.get(API + '/move', params={'dir': 'forward', 'ms': 100}, timeout=20).json()
+    check('/move after a brownout: reconnects the car', r['valid'], r)
     post('/disconnect')
     r = requests.get(API + '/photo', timeout=15)
     check('/photo connects by itself', r.ok and r.content[:2] == b'\xff\xd8', r.status_code)

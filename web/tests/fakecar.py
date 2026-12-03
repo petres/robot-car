@@ -2,6 +2,8 @@
 
 usage: fakecar.py CAR_PORT CAM_PORT CTRL_PORT [--blackhole] [--fps N]
 Prints one line per event: <t> <kind> <detail>
+The car reports a heading that follows its N:120 turns, and bumps into something ({blocked})
+0.2 s after a drive command with speed 77.
 """
 import json
 import os
@@ -32,6 +34,9 @@ def handle_car(conn):
     buf, begin = '', True
     hb_ok, hb_missed, last_hb = False, 0, time.monotonic()
     pending_reply = ''
+    turns = []  # (due, reply, degrees clockwise) of N:120 turns: answered when done, dropped by a new command
+    heading = 0
+    bump_at = None
     while True:
         try:
             data = conn.recv(1024)
@@ -47,7 +52,7 @@ def handle_car(conn):
                     begin = True
                     if buf == '{Heartbeat}':
                         hb_ok = True
-                        pending_reply += '{V_7.62}'  # the UNO's answer: battery voltage
+                        pending_reply += '{V_7.62}{Y_%d}' % heading  # the UNO's answer: battery, heading
                     else:
                         log('cmd', buf)
                         try:
@@ -55,7 +60,16 @@ def handle_car(conn):
                         except ValueError:
                             cmd = {}
                         h = cmd.get('H')
-                        if cmd.get('N') == 22:  # line sensor: a value per side
+                        if cmd.get('N') in (100, 102, 120):
+                            turns.clear()
+                            bump_at = None
+                        if cmd.get('N') == 102 and cmd.get('D2') == 77:
+                            bump_at = time.monotonic() + 0.2
+                        if cmd.get('N') == 120:  # turn: ~200 deg/s, ends 1 degree short
+                            deg = cmd.get('D2', 0)
+                            turns.append((time.monotonic() + deg / 200 + 0.3, '{%s_%d}' % (h, deg - 1),
+                                          (deg - 1) * (1 if cmd.get('D1') == 4 else -1)))
+                        elif cmd.get('N') == 22:  # line sensor: a value per side
                             pending_reply += '{%s_%d}' % (h, 160 + cmd.get('D1', 0))
                         elif cmd.get('N') == 23:
                             pending_reply += '{%s_false}' % h
@@ -64,6 +78,14 @@ def handle_car(conn):
                     buf = ''
         except socket.timeout:
             pass
+        for t in [t for t in turns if t[0] <= time.monotonic()]:
+            turns.remove(t)
+            pending_reply += t[1]
+            heading = (heading + t[2]) % 360
+        if bump_at is not None and bump_at <= time.monotonic():
+            bump_at = None
+            log('bump')
+            pending_reply += '{blocked}'
         if time.monotonic() - last_hb > 1:
             # glue the heartbeat and pending replies into one packet on purpose
             conn.sendall(('{Heartbeat}' + pending_reply).encode())
