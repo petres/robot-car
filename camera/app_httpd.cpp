@@ -407,65 +407,6 @@ static esp_err_t index_handler(httpd_req_t *req)
     return httpd_resp_send(req, (const char *)index_ov2640_html_gz, index_ov2640_html_gz_len);
 }
 
-static esp_err_t Test1_handler(httpd_req_t *req)
-{
-    Serial.println("Test1_handler...");
-    char *buf;
-    size_t buf_len;
-    char variable[32] = {
-        0,
-    };
-    char value[32] = {
-        0,
-    };
-    buf_len = httpd_req_get_url_query_len(req) + 1;
-    if (buf_len > 1)
-    {
-        buf = (char *)malloc(buf_len);
-        if (!buf)
-        {
-            httpd_resp_send_500(req);
-            return ESP_FAIL;
-        }
-        if (httpd_req_get_url_query_str(req, buf, buf_len) == ESP_OK)
-        {
-            if (httpd_query_key_value(buf, "var", variable, sizeof(variable)) == ESP_OK)
-            {
-               // Serial2.println(variable);
-            }
-            else
-            {
-                free(buf);
-                httpd_resp_send_404(req);
-                return ESP_FAIL;
-            }
-        }
-        else
-        {
-            free(buf);
-            httpd_resp_send_404(req);
-            return ESP_FAIL;
-        }
-        free(buf);
-    }
-    else
-    {
-        httpd_resp_send_404(req);
-        return ESP_FAIL;
-    }
-
-    // httpd_resp_send(req, (const char *)"index", 5);
-    return ESP_OK;
-}
-
-static esp_err_t Test2_handler(httpd_req_t *req)
-{
-    Serial.println("Test2_handler...");
-
-    //  httpd_resp_send(req, (const char *)"index", 5);
-    httpd_resp_send(req, (const char *)"index", 5);
-    return ESP_OK;
-}
 // Firmware update over HTTP (the IoT network accepts connections from home, but cannot
 // connect back, so ArduinoOTA would not work):
 //   curl -H "X-OTA-Token: <OTA_TOKEN>" --data-binary @camera.ino.bin http://<ip>/update
@@ -564,29 +505,10 @@ void startCameraServer()
         .handler = stream_handler,
         .user_ctx = NULL};
 
-    httpd_uri_t Test_uri = {
-        .uri = "/Test",
-        .method = HTTP_GET,
-        //.handler = Test_handler,
-        .handler = stream_handler,
-        .user_ctx = NULL};
-
-    httpd_uri_t Test1_uri = {
-        .uri = "/test1",
-        .method = HTTP_GET,
-        .handler = Test1_handler,
-        .user_ctx = NULL};
-
     httpd_uri_t update_uri = {
         .uri = "/update",
         .method = HTTP_POST,
         .handler = update_handler,
-        .user_ctx = NULL};
-
-    httpd_uri_t Test2_uri = {
-        .uri = "/test2",
-        .method = HTTP_GET,
-        .handler = Test2_handler,
         .user_ctx = NULL};
 
     ra_filter_init(&ra_filter, 20);
@@ -597,9 +519,6 @@ void startCameraServer()
         httpd_register_uri_handler(camera_httpd, &cmd_uri);
         httpd_register_uri_handler(camera_httpd, &status_uri);
         httpd_register_uri_handler(camera_httpd, &capture_uri);
-        httpd_register_uri_handler(camera_httpd, &Test_uri);
-        httpd_register_uri_handler(camera_httpd, &Test1_uri);
-        httpd_register_uri_handler(camera_httpd, &Test2_uri);
         httpd_register_uri_handler(camera_httpd, &update_uri);
     }
     config.server_port += 1; //视频流端口

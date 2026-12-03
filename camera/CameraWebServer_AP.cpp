@@ -115,20 +115,6 @@ void CameraWebServer_AP::CameraWebServer_AP_Init(void)
 
   Serial.println("\r\n");
 
-  uint64_t chipid = ESP.getEfuseMac();
-  char string[10];
-  sprintf(string, "%04X", (uint16_t)(chipid >> 32));
-  String mac0_default = String(string);
-  sprintf(string, "%08X", (uint32_t)chipid);
-  String mac1_default = String(string);
-  String url = ssid + mac0_default + mac1_default;
-  const char *mac_default = url.c_str();
-
-  Serial.println(":----------------------------:");
-  Serial.print("wifi_name:");
-  Serial.println(mac_default);
-  Serial.println(":----------------------------:");
-  wifi_name = mac0_default + mac1_default;
 
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);

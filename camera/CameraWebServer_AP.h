@@ -17,14 +17,6 @@ class CameraWebServer_AP
 
 public:
   void CameraWebServer_AP_Init(void);
-  String wifi_name;
-
-private:
-  // const char *ssid = "ESP32_CAM";
-  // const char *password = "elegoo2020";
-  char *ssid = "ELEGOO-";
-  //char *password = "elegoo2020";
-  char *password = "";
 };
 
 #endif
