@@ -1767,11 +1767,29 @@ void ApplicationFunctionSet::ApplicationFunctionSet_IRrecv(void)
     }
   }
 }
+/*Link watchdog (robot-car addition): the ESP32 passes on the heartbeat of its TCP client
+  every second. Once one has arrived, manual driving stops when nothing comes over serial
+  for SerialLink_Timeout ms (ESP32 hung, rebooting or without power), instead of driving on
+  with the last command. N:100 (sent by the ESP32 when its client leaves) disarms it again,
+  so the IR remote and the original firmware without heartbeats work as before.
+  Each heartbeat is answered with the battery voltage: {V_7.62}*/
+static const unsigned long SerialLink_Timeout = 2000;
+static unsigned long SerialLink_Millis = 0;
+static bool SerialLink_Armed = false;
 /*Data analysis on serial port*/
 void ApplicationFunctionSet::ApplicationFunctionSet_SerialPortDataAnalysis(void)
 {
   static String SerialPortData = "";
   uint8_t c = "";
+  if (SerialLink_Armed && millis() - SerialLink_Millis > SerialLink_Timeout)
+  {
+    SerialLink_Armed = false;
+    SmartRobotCarFunctionalModel m = Application_SmartRobotCarxxx0.Functional_Mode;
+    if (m == Rocker_mode || m == CMD_MotorControl || m == CMD_CarControl_NoTimeLimit || m == CMD_MotorControl_Speed)
+    {
+      Application_SmartRobotCarxxx0.Functional_Mode = CMD_ClearAllFunctions_Standby_mode;
+    }
+  }
   if (Serial.available() > 0)
   {
     while (c != '}' && Serial.available() > 0)
@@ -1787,6 +1805,16 @@ void ApplicationFunctionSet::ApplicationFunctionSet_SerialPortDataAnalysis(void)
 #if _Test_print
     Serial.println(SerialPortData);
 #endif
+    SerialLink_Millis = millis();
+    if (SerialPortData.indexOf("{Heartbeat}") >= 0)
+    {
+      SerialPortData = "";
+      SerialLink_Armed = true;
+      Serial.print("{V_");
+      Serial.print(VoltageData_V);
+      Serial.print("}");
+      return;
+    }
     // if (true == SerialPortData.equals("{f}") || true == SerialPortData.equals("{b}") || true == SerialPortData.equals("{l}") || true == SerialPortData.equals("{r}"))
     // {
     //   Serial.print(SerialPortData);
@@ -1924,6 +1952,7 @@ void ApplicationFunctionSet::ApplicationFunctionSet_SerialPortDataAnalysis(void)
         break;
       case 100:                                                                             /*<Command：N 100> */
         Application_SmartRobotCarxxx0.Functional_Mode = CMD_ClearAllFunctions_Standby_mode; /*Clear all function:Enter standby mode*/
+        SerialLink_Armed = false;                                                           /*client gone: link watchdog off*/
 #if _is_print
         Serial.print("{ok}");
         //Serial.print('{' + CommandSerialNumber + "_ok}");
