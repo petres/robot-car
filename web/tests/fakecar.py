@@ -51,10 +51,16 @@ def handle_car(conn):
                     else:
                         log('cmd', buf)
                         try:
-                            h = json.loads(buf).get('H')
+                            cmd = json.loads(buf)
                         except ValueError:
-                            h = None
-                        pending_reply += '{' + h + '_ok}' if h else '{ok}'
+                            cmd = {}
+                        h = cmd.get('H')
+                        if cmd.get('N') == 22:  # line sensor: a value per side
+                            pending_reply += '{%s_%d}' % (h, 160 + cmd.get('D1', 0))
+                        elif cmd.get('N') == 23:
+                            pending_reply += '{%s_false}' % h
+                        else:
+                            pending_reply += '{' + h + '_ok}' if h else '{ok}'
                     buf = ''
         except socket.timeout:
             pass

@@ -15,6 +15,7 @@ const store = createStore({
     state: () => ({
         config: null,
         status: null,
+        board: null,  // camera board status: uptime, reset reason, Wi-Fi signal (rssi)
         backendReachable: true,
         error: null,
         speed: storedSpeed(),  // keyboard/button speed and joystick maximum
@@ -45,6 +46,9 @@ const store = createStore({
         setStatus(state, status) {
             state.status = status
         },
+        setBoard(state, board) {
+            state.board = board
+        },
         setBackendReachable(state, reachable) {
             state.backendReachable = reachable
         },
@@ -64,6 +68,11 @@ const store = createStore({
                     commit('setBackendReachable', false)
                     setTimeout(() => dispatch('init'), 2000)
                 })
+        },
+        pollBoard({ commit }) {
+            return axios.get('/api/board')
+                .then((response) => commit('setBoard', response.data.valid ? response.data : null))
+                .catch(() => commit('setBoard', null))
         },
         pollStatus({ commit }) {
             return axios.get('/api/status')

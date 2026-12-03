@@ -11,17 +11,27 @@ import { useStore } from 'vuex'
 
 const store = useStore()
 
-let timer = null
+let timer = null, boardTimer = null
 const poll = () => {
     store.dispatch('pollStatus').finally(() => {
         timer = setTimeout(poll, 2000)
+    })
+}
+// camera board (Wi-Fi signal, last reset): a request to the ESP32, so less often
+const pollBoard = () => {
+    store.dispatch('pollBoard').finally(() => {
+        boardTimer = setTimeout(pollBoard, 5000)
     })
 }
 
 onMounted(() => {
     store.dispatch('init')
     poll()
+    pollBoard()
 })
 
-onUnmounted(() => clearTimeout(timer))
+onUnmounted(() => {
+    clearTimeout(timer)
+    clearTimeout(boardTimer)
+})
 </script>

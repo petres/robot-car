@@ -41,7 +41,9 @@ stack: js, webpack, vue, vuex, tailwind
 
 - `/` full screen camera with joystick (bottom right), camera servo buttons; arrow keys
   drive (two keys = diagonal), `a`/`s` turn the camera
-- `/detail` connect/disconnect, buttons, speed slider, distance sensor, direct messages,
+- both pages: status line with car/camera connection, battery voltage (red below 7.0 V) and the
+  car's Wi-Fi signal (yellow below −60 dBm, red below −70 dBm)
+- `/detail` connect/disconnect, buttons, speed slider, line sensor, direct messages,
   replies from the car, camera board status (uptime, last reset reason, Wi-Fi signal)
 - `src/drive.js` holds the driving logic for both pages; `src/motion.js` shapes the commands:
   - soft start: speed rises by at most 20 per command, one command per 80 ms (0 → 120 in
@@ -97,7 +99,10 @@ when:
   message from it. Our ESP32 firmware passes the heartbeats on to the UNO, and our UNO
   firmware (`main/`, "link watchdog") answers each with the battery voltage `{V_7.62}`.
   The watchdog is armed by the first heartbeat and disarmed by `{"N":100}`, so an UNO
-  with this firmware still works with the original ESP32 firmware and the IR remote.
+  with this firmware still works with the original ESP32 firmware.
+
+The UNO firmware also ramps up itself and pauses before reversing (`main/README.md`), so
+clients that send full speed at once (curl, other apps) do not cause current peaks either.
 
 ## tests
 

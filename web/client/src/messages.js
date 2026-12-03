@@ -1,4 +1,4 @@
-// Commands of the ELEGOO Smart Robot Car V4.0 firmware (main/ApplicationFunctionSet_xxx0.cpp).
+// Commands of the car's UNO firmware (main/main.ino, protocol in main/README.md).
 // An "H" field is echoed in the reply: {H_ok} or {H_<value>}.
 
 const move_cam_dir_2_code = {
@@ -16,11 +16,18 @@ const set_cam_servo = (angle) => ({
     D2: angle,
 })
 
-// reply {H_<distance in cm>}
-const get_ultra_value = (h = 'distance') => ({
-    N: 21,
-    D1: 2,
-    H: h,
+// line sensor underneath: reply {line_<side>_<0..1023>}, dark (on the line) is about 250..850
+const LINE_SIDES = ['L', 'M', 'R']
+const read_line = (side) => ({
+    N: 22,
+    D1: LINE_SIDES.indexOf(side),
+    H: `line_${side}`,
+})
+
+// reply {lifted_true} when the car is off the ground
+const read_lifted = () => ({
+    N: 23,
+    H: 'lifted',
 })
 
 const rocker_move_dir_2_code = {
@@ -47,6 +54,8 @@ export {
     move_cam_servo,
     set_cam_servo,
     rocker_move,
-    get_ultra_value,
+    LINE_SIDES,
+    read_line,
+    read_lifted,
     stop_all,
 }

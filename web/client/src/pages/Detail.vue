@@ -42,9 +42,9 @@
             </div>
         </div>
         <div class="group">
-            <div class="group-title">Sensors:</div>
-            <button @click="r.send(md.get_ultra_value())" class="mr-2">Distance</button>
-            <span class="text-xs">{{ distance }}</span>
+            <div class="group-title">Line sensor underneath:</div>
+            <button @click="readLine" class="mr-2">Read</button>
+            <span class="text-xs">{{ line }}</span>
         </div>
         <div class="group">
             <div class="group-title">Direct message:</div>
@@ -62,8 +62,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted } from 'vue'
-import axios from 'axios'
+import { ref, computed } from 'vue'
 import { useStore } from 'vuex'
 
 import JoystickControl from '@/JoystickControl.vue'
@@ -89,26 +88,26 @@ const speed = computed({
 const status = computed(() => store.state.status)
 const received = computed(() => (status.value ? [...status.value.received].reverse() : []))
 
-// camera board status: a "brownout" reset means the battery voltage dropped too far
-const board = ref(null)
-let boardTimer = null
-const pollBoard = () => axios.get('/api/board')
-    .then((response) => { board.value = response.data.valid ? response.data : null })
-    .catch(() => { board.value = null })
-onMounted(() => {
-    pollBoard()
-    boardTimer = setInterval(pollBoard, 5000)
-})
-onUnmounted(() => clearInterval(boardTimer))
+// camera board status (polled in App.vue): a "brownout" reset means the battery voltage dropped too far
+const board = computed(() => store.state.board)
 
 const uptime = computed(() => {
     const s = board.value ? board.value.uptime_s : 0
     return s < 120 ? `${s} s` : s < 7200 ? `${Math.round(s / 60)} min` : `${Math.round(s / 3600)} h`
 })
 
-// last reply to the distance request: {distance_<cm>}
-const distance = computed(() => {
-    const m = received.value.find((m) => m.message.startsWith('{distance_'))
-    return m ? `${m.message.slice(10, -1)} cm` : ''
+// line sensor: replies {line_L_<value>} ... and {lifted_true|false}
+const readLine = () => {
+    md.LINE_SIDES.forEach((side) => r.send(md.read_line(side)))
+    r.send(md.read_lifted())
+}
+const line = computed(() => {
+    const last = (prefix) => {
+        const m = received.value.find((m) => m.message.startsWith(`{${prefix}_`))
+        return m ? m.message.slice(prefix.length + 2, -1) : null
+    }
+    const values = md.LINE_SIDES.map((side) => `${side} ${last(`line_${side}`) ?? '?'}`)
+    const lifted = last('lifted')
+    return lifted === null ? '' : `${values.join(' · ')} · ${lifted === 'true' ? 'lifted' : 'on the ground'}`
 })
 </script>
