@@ -1,0 +1,7 @@
+.pixi/
+client/node_modules/
+client/dist/
+tests/
+server/instance/
+**/__pycache__/
+deploy/

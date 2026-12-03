@@ -20,7 +20,7 @@ pixi run front                      # frontend on :8000, proxies /api to :8888
 ```
 
 `server/instance/config.json` holds the car's address (template:
-`config.template.json`, `config-ap.json` for the car's own access point):
+`config.template.json`, `config-ap.json` for the car's own access point; pepi: `deploy/`):
 
 | key | meaning |
 |---|---|
@@ -120,13 +120,23 @@ works next to a running `back`/`front`; it also needs 9333, 18100, 18180 and 181
 
 ## deployment (pepi)
 
-`config.json` next to this README (template `config.template.json`) names host and paths.
+One container per car on pepi (rootless Docker of the `petres-apps` account, `~/docker/robot-car`),
+same image (`Dockerfile`: page build + backend; `server/wsgi.py` serves the page at `/` and the
+backend under `/api`, like the dev setup):
+
+| car | container | port | URL |
+|---|---|---|---|
+| car 1, esp32-rc1 (.51) | `rc1` | 127.0.0.1:8781 | https://rc1.dach.abteil.org |
+| car 2, esp32-rc2 (.52) | `rc2` | 127.0.0.1:8782 | https://rc2.dach.abteil.org |
 
 ```bash
-client/bin/deploy.sh   # build, rsync dist/ to the web root
-server/bin/deploy.sh   # rsync server/ (without instance/), update its venv, restart the user unit
+bin/deploy-pepi.sh   # rsync web/ to apps.pepi:docker/robot-car, build, restart both containers
 ```
 
-On the server the backend runs from a venv (`server/bin/venv.sh`, `requirements.txt`) as user
-unit `robot-car-api-server` (`aux/api-server.service`, gunicorn via `server/bin/gunicorn.sh`,
-one worker); Caddy serves the client and proxies `/api/*` (`aux/caddy`).
+Configs per car: `deploy/rc1.json`, `deploy/rc2.json`; compose file `deploy/compose.yml`; logs in the
+volumes `robot-car_logs-rc1/-rc2`. Caddy site (`deploy/caddy`, on pepi in
+`/etc/caddy/sites-available/robot-car`): home network and VPN without login, otherwise basic auth.
+The agent API is at `https://rcN.dach.abteil.org/api/` (docs at that address).
+
+The ESP32 serves one TCP client at a time: while pepi's backend is connected to a car, a dev
+backend on the laptop cannot drive it (disconnect one of them first).

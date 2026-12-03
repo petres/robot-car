@@ -1,0 +1,17 @@
+# Robot cars on pepi: /etc/caddy/sites-available/robot-car (enabled by symlink in sites-enabled).
+# Web app + agent API of each car, rootless Docker of petres-apps (~petres-apps/docker/robot-car).
+# Home network + VPN without login, everyone else basic auth (snippet authIfNotLocal in the Caddyfile).
+# flush_interval -1: pass the MJPEG stream on frame by frame.
+https://rc1.dach.abteil.org {
+	import authIfNotLocal
+	reverse_proxy 127.0.0.1:8781 {
+		flush_interval -1
+	}
+}
+
+https://rc2.dach.abteil.org {
+	import authIfNotLocal
+	reverse_proxy 127.0.0.1:8782 {
+		flush_interval -1
+	}
+}

@@ -1,0 +1,26 @@
+# One container per car, same image. Deployed to pepi (rootless Docker of petres-apps,
+# ~/docker/robot-car) by bin/deploy-pepi.sh; Caddy: deploy/caddy.
+name: robot-car
+
+x-car: &car
+  build: ..
+  image: robot-car-web
+  restart: unless-stopped
+
+services:
+  rc1:
+    <<: *car
+    ports: ["127.0.0.1:8781:8000"]
+    volumes:
+      - ./rc1.json:/config/config.json:ro
+      - logs-rc1:/logs
+  rc2:
+    <<: *car
+    ports: ["127.0.0.1:8782:8000"]
+    volumes:
+      - ./rc2.json:/config/config.json:ro
+      - logs-rc2:/logs
+
+volumes:
+  logs-rc1:
+  logs-rc2:
