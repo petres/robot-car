@@ -5,8 +5,10 @@
 // light commands.
 //
 // Safety: soft start and pause before reversing (motors.cpp), link watchdog (stops driving
-// when the ESP32's heartbeats stop), loop never blocks (servo moves in the background).
+// when the ESP32's heartbeats stop), stop on a jolt (bumped into something), loop never blocks
+// (servo moves in the background).
 #include <avr/wdt.h>
+#include <EEPROM.h>
 #include <FastLED.h>
 #include <Servo.h>
 
@@ -28,9 +30,19 @@ const float BATTERY_OK_V = 7.2;              // ... until it is above this again
 const unsigned long LOW_BATTERY_MS = 5000;
 const uint8_t STRAIGHT_KP = 2;               // forward/backward: PWM steps per degree off course
 const unsigned long SERVO_MOVE_MS = 500;     // servo powered this long after a move
+const float TURN_LEAD_START_S = 0.05;        // turning: brake this long before the angle is reached;
+                                             // learned from how far each turn coasts after the brake
+const unsigned long TURN_SETTLE_MS = 300;    // ... and measure the angle this long after the brake
+const unsigned long TURN_STALL_MS = 600;     // turning slower than TURN_STALL_DPS this long: stuck
+const float TURN_STALL_DPS = 10;
 const int LINE_LIFTED = 950;                 // line sensor: all three above this = lifted
+const uint8_t BUMP_DEFAULT = 10;             // stop when a jolt exceeds this many 0.1 g (N:121)
+const unsigned long LEARN_SIGN_MS = 300;     // spinning this long the "wrong" way: gyro is mounted the other way
+const int EEPROM_MAGIC = 0, EEPROM_SIGN = 1;
+const int EEPROM_TRIM_MAGIC = 2, EEPROM_TRIM = 3;  // gyro rest target (N:125), 2 bytes
+const int EEPROM_GAIN_MAGIC = 5, EEPROM_GAIN = 6;  // gyro gain x 100 (N:126), 2 bytes
 
-enum Mode : uint8_t { STANDBY, DRIVE, TIMED };
+enum Mode : uint8_t { STANDBY, DRIVE, TIMED, TURN };
 // values of N:102 D1
 enum Direction : uint8_t {
   SIDES, FORWARD, BACKWARD, LEFT, RIGHT, LEFT_FORWARD, LEFT_BACKWARD, RIGHT_FORWARD, RIGHT_BACKWARD
@@ -48,6 +60,28 @@ static unsigned long lastMessage = 0;
 static unsigned long timedUntil = 0;
 static bool timedLimit = false;
 static char timedH[16];
+
+struct Turn {
+  Direction direction;
+  uint8_t speed;
+  float start, target;              // degrees
+  unsigned long started, timeout, braked, slowSince;
+  bool braking;
+  float rateAtBrake, turnedAtBrake;
+  char h[16];
+};
+static Turn turn;
+static float turnLead = TURN_LEAD_START_S;
+
+// +1 when yaw() grows turning clockwise (seen from above), -1 when the gyro is mounted the other
+// way round; learned from spins on the spot, kept in EEPROM
+static int8_t clockwise = 1;
+static unsigned long wrongSignSince = 0;
+
+static uint8_t bumpLimit = BUMP_DEFAULT;  // 0.1 g, 0 = off
+static float joltMax = 0;
+static unsigned long blockedAt = 0;       // last {blocked}; 0: none
+const uint16_t BLOCKED_HOLD_MS = 500;     // drive commands after {blocked} are ignored this long                 // largest jolt while driving since the last N:122
 
 static float battery = 0;
 static bool lowBattery = false;
@@ -80,6 +114,9 @@ static void replyNumber(int value) {
 
 /* ---------- driving ---------- */
 
+// degrees turned clockwise since start
+static float heading() { return clockwise * gyro::yaw(); }
+
 static void standby() {
   mode = STANDBY;
   direction = SIDES;
@@ -90,7 +127,7 @@ static void standby() {
 // direction and speed, keeping the mode
 static void steer(Direction d, uint8_t s) {
   if (d != direction && (d == FORWARD || d == BACKWARD)) {
-    course = gyro::yaw();
+    course = heading();
   }
   direction = d;
   speed = s;
@@ -116,12 +153,38 @@ static void driveSides(int left, int right) {
 
 static int clampSpeed(long v) { return constrain(v, 0, 255); }
 
-// motor speeds for the current direction; straight moves are held on course with the gyro
+static bool driving() { return mode == DRIVE || mode == TIMED || mode == TURN; }
+
+// a spin on the spot shows which way the gyro counts (the motor wiring is known to be right)
+static void learnClockwise() {
+  bool spinning = driving() && (direction == LEFT || direction == RIGHT)
+                  && abs(motors::left()) >= 50 && abs(motors::right()) >= 50;
+  float rate = gyro::rate();
+  if (!spinning || fabs(rate) < 30) {
+    wrongSignSince = 0;
+    return;
+  }
+  int8_t seen = (rate > 0) == (direction == RIGHT) ? 1 : -1;
+  if (seen == clockwise) {
+    wrongSignSince = 0;
+  } else if (wrongSignSince == 0) {
+    wrongSignSince = millis();
+  } else if (millis() - wrongSignSince > LEARN_SIGN_MS) {
+    clockwise = seen;
+    course = -course;  // keep holding the same real direction
+    EEPROM.update(EEPROM_MAGIC, 0xA5);
+    EEPROM.update(EEPROM_SIGN, (uint8_t)clockwise);
+    wrongSignSince = 0;
+  }
+}
+
+// motor speeds for the current direction; straight moves are held on course with the gyro:
+// off course to the right (clockwise) -> right side faster
 static void applyDrive() {
   int s = speed, left = 0, right = 0;
   int e = 0;
   if ((direction == FORWARD || direction == BACKWARD) && gyro::ok() && s > 0) {
-    e = (int)(STRAIGHT_KP * (gyro::yaw() - course));
+    e = (int)(STRAIGHT_KP * (heading() - course));
   }
   switch (direction) {
     case FORWARD: left = clampSpeed(s - e); right = clampSpeed(s + e); break;
@@ -135,6 +198,89 @@ static void applyDrive() {
     case SIDES: left = sideLeft; right = sideRight; break;
   }
   motors::set(left, right);
+}
+
+/* ---------- turning by an angle (N:120) ---------- */
+
+static void startTurn(Direction d, int degrees, uint8_t s) {
+  standby();
+  mode = TURN;
+  turn.direction = d;
+  turn.speed = s;
+  turn.start = gyro::yaw();
+  turn.target = degrees;
+  turn.started = millis();
+  turn.timeout = 2000 + 40UL * degrees;
+  turn.slowSince = 0;
+  turn.braking = false;
+  strcpy(turn.h, h);
+  steer(d, s);
+}
+
+// a jolt while driving means the car hit something: stop and say so ({blocked}; a turn still
+// answers with its angle). Returns true if it stopped.
+static bool bumped() {
+  float jolt = gyro::jolt();
+  if (!driving() || motors::idle() || (mode == TURN && turn.braking)) {
+    return false;
+  }
+  joltMax = max(joltMax, jolt);
+  if (bumpLimit == 0 || jolt * 10 < bumpLimit) {
+    return false;
+  }
+  Serial.print(F("{blocked}"));
+  blockedAt = millis() | 1;  // commands already on their way must not drive on into it
+  if (mode == TURN) {
+    turn.rateAtBrake = 0;  // nothing to learn from this one
+    turn.turnedAtBrake = fabs(gyro::yaw() - turn.start);
+    motors::brake();
+    turn.braking = true;
+    turn.braked = millis();
+  } else {
+    standby();
+  }
+  return true;
+}
+
+// spins until the gyro has seen the angle (minus what the car turns on after the brake), brakes,
+// waits, then answers {H_<degrees actually turned>}
+static void turnStep() {
+  float turned = fabs(gyro::yaw() - turn.start);
+  unsigned long now = millis();
+  if (turn.braking) {
+    if (now - turn.braked >= TURN_SETTLE_MS) {
+      if (turn.rateAtBrake > 30) {  // learn the coasting time from a proper turn
+        float coast = (turned - turn.turnedAtBrake) / turn.rateAtBrake;
+        turnLead = constrain(0.6 * turnLead + 0.4 * coast, 0.0, 0.3);
+      }
+      standby();
+      Serial.print('{');
+      Serial.print(turn.h);
+      Serial.print('_');
+      Serial.print((int)(turned + 0.5));
+      Serial.print('}');
+    }
+    return;
+  }
+  float rate = fabs(gyro::rate());
+  bool stalled = false;
+  if (now - turn.started > 1000 && rate < TURN_STALL_DPS) {  // after the soft start
+    if (turn.slowSince == 0) {
+      turn.slowSince = now;
+    }
+    stalled = now - turn.slowSince > TURN_STALL_MS;
+  } else {
+    turn.slowSince = 0;
+  }
+  if (turn.target - turned <= rate * turnLead || now - turn.started > turn.timeout || stalled) {
+    turn.rateAtBrake = rate;
+    turn.turnedAtBrake = turned;
+    motors::brake();
+    turn.braking = true;
+    turn.braked = now;
+    return;
+  }
+  applyDrive();
 }
 
 /* ---------- line sensor (read only) ---------- */
@@ -229,6 +375,12 @@ static void handle(const char *msg) {
     Serial.print(F("{V_"));
     Serial.print(battery);
     Serial.print('}');
+    if (gyro::ok()) {  // heading: degrees clockwise since start, 0..359
+      int deg = ((long)floor(heading() + 0.5) % 360 + 360) % 360;
+      Serial.print(F("{Y_"));
+      Serial.print(deg);
+      Serial.print('}');
+    }
     return;
   }
   if (!findKey(msg, "N")) {
@@ -237,6 +389,14 @@ static void handle(const char *msg) {
   long n = number(msg, "N"), d1 = number(msg, "D1"), d2 = number(msg, "D2"), d3 = number(msg, "D3");
   text(msg, "H", h, sizeof h);
 
+  bool moves = n == 1 || n == 2 || n == 3 || n == 4 || n == 120
+               || (n == 102 && d1 >= FORWARD && d1 <= RIGHT_BACKWARD);
+  if (moves && blockedAt != 0 && millis() - blockedAt < BLOCKED_HOLD_MS) {
+    if (h[0]) {
+      reply(h, F("blocked"));
+    }
+    return;
+  }
   switch (n) {
     case 1: {  // one or both sides: D1 0 both / 1 right / 2 left, D2 speed, D3 0 stop / 1 forward / 2 backward
       if (d3 == 0) {
@@ -284,6 +444,72 @@ static void handle(const char *msg) {
       if (d1 == 2 || d1 == 3) servoMove(2, d2 / 10);
       reply(h, F("ok"));
       break;
+    case 120: {  // turn by an angle: D1 3 left / 4 right, D2 degrees (1..360), D3 speed; {H_<degrees turned>} when done
+      if ((d1 != LEFT && d1 != RIGHT) || d2 < 1 || d2 > 360) {
+        break;
+      }
+      if (!gyro::ok()) {
+        reply(h, F("nogyro"));
+        break;
+      }
+      startTurn((Direction)d1, d2, d3 > 0 ? clampSpeed(d3) : 90);
+      break;
+    }
+    case 121:  // stop on jolts above D1 x 0.1 g (0: off, default 10)
+      bumpLimit = constrain(d1, 0, 40);
+      reply(h, F("ok"));
+      break;
+    case 122:  // largest jolt while driving since the last N:122, in 0.01 g: {H_<n>}
+      replyNumber((int)(joltMax * 100 + 0.5));
+      joltMax = 0;
+      break;
+    case 123: {  // gyro diagnosis: {H_<id>,<dlpf>,<gyro cfg>,<accel cfg>,<ax>,<ay>,<az>,<gx>,<gy>,<gz>,<z trim>} (raw), {H_none}
+      uint8_t config[4];
+      int16_t values[7];
+      if (!gyro::raw(config, values)) {
+        reply(h, F("none"));
+        break;
+      }
+      Serial.print('{');
+      Serial.print(h);
+      Serial.print('_');
+      for (uint8_t i = 0; i < 4; i++) {
+        Serial.print(config[i]);
+        Serial.print(',');
+      }
+      for (uint8_t i = 0; i < 7; i++) {
+        Serial.print(values[i]);
+        Serial.print(i < 6 ? ',' : '}');
+      }
+      break;
+    }
+    case 124:  // gyro range D1 0..3 (+-250, 500, 1000, 2000 deg/s), until the next start: {H_ok} / {H_bad}
+      reply(h, gyro::setRange(d1) ? F("ok") : F("bad"));
+      break;
+    case 125: {  // trim the gyro to read D1 x 100 at rest (car standing still), kept in EEPROM: {H_ok}
+      int target = constrain(d1, -300, 300) * 100;
+      if (driving() || !gyro::retrim(target)) {
+        reply(h, F("bad"));
+        break;
+      }
+      EEPROM.update(EEPROM_TRIM_MAGIC, 0xA6);
+      EEPROM.update(EEPROM_TRIM, (uint8_t)(target >> 8));
+      EEPROM.update(EEPROM_TRIM + 1, (uint8_t)(target & 0xFF));
+      reply(h, F("ok"));
+      break;
+    }
+    case 126: {  // gyro gain D1 / 100 (50..2000), for a chip that reads too little; kept in EEPROM: {H_ok}
+      if (d1 < 50 || d1 > 2000) {
+        reply(h, F("bad"));
+        break;
+      }
+      gyro::setGain(d1 / 100.0);
+      EEPROM.update(EEPROM_GAIN_MAGIC, 0xA7);
+      EEPROM.update(EEPROM_GAIN, (uint8_t)(d1 >> 8));
+      EEPROM.update(EEPROM_GAIN + 1, (uint8_t)(d1 & 0xFF));
+      reply(h, F("ok"));
+      break;
+    }
     case 22: {  // line sensor D1 0 left / 1 middle / 2 right -> {H_<0..1023>}, darker = higher
       uint8_t pins[] = {PIN_LINE_L, PIN_LINE_M, PIN_LINE_R};
       if (d1 >= 0 && d1 <= 2) {
@@ -359,7 +585,7 @@ static void readSerial() {
 static void checkLink() {
   if (linked && millis() - lastMessage > LINK_TIMEOUT_MS) {
     linked = false;
-    if (mode == DRIVE || mode == TIMED) {
+    if (mode == DRIVE || mode == TIMED || mode == TURN) {
       standby();
     }
   }
@@ -438,7 +664,16 @@ void setup() {
   FastLED.addLeds<NEOPIXEL, PIN_LED>(led, 1);
   servoMove(1, 9);
   servoMove(2, 9);
+  if (EEPROM.read(EEPROM_TRIM_MAGIC) == 0xA6) {
+    gyro::setRestTarget((int16_t)((EEPROM.read(EEPROM_TRIM) << 8) | EEPROM.read(EEPROM_TRIM + 1)));
+  }
+  if (EEPROM.read(EEPROM_GAIN_MAGIC) == 0xA7) {
+    gyro::setGain(((EEPROM.read(EEPROM_GAIN) << 8) | EEPROM.read(EEPROM_GAIN + 1)) / 100.0);
+  }
   gyro::init();  // measures the gyro offset: the car should stand still
+  if (EEPROM.read(EEPROM_MAGIC) == 0xA5) {
+    clockwise = (int8_t)EEPROM.read(EEPROM_SIGN) < 0 ? -1 : 1;
+  }
   wdt_enable(WDTO_2S);
   Serial.print(F("{ready}"));
 }
@@ -461,9 +696,14 @@ void loop() {
     case DRIVE:
       applyDrive();
       break;
+    case TURN:
+      turnStep();
+      break;
     default:
       break;
   }
+  bumped();
+  learnClockwise();
   motors::update();
   gyro::update(motors::idle());
   servoUpdate();

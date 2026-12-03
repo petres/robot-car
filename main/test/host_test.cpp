@@ -4,6 +4,7 @@
 #include "FastLED.h"
 #include "Servo.h"
 #include "Wire.h"
+#include "EEPROM.h"
 
 namespace fake {
 unsigned long now_us = 1000000;
@@ -13,12 +14,16 @@ int servoAngle[32];
 bool servoAttached[32];
 uint32_t ledColour;
 uint8_t ledLevel;
-int gyroZ = 0;
-bool gyroPresent = true;
+int gyroZ = 0, accelX = 0, accelY = 0;
+bool gyroPresent = true, clipAtZero = false;
+int gyroBias = 0, zTrim = 0;
+float gyroSensitivity = 1;
+uint8_t eeprom[1024];
 }  // namespace fake
 FakeSerial Serial;
 FakeFastLED FastLED;
 FakeWire Wire;
+FakeEEPROM EEPROM;
 
 #include "../main.ino"
 
@@ -37,9 +42,26 @@ static int rightWheel() { return wheel(5, 7); }
 static int leftWheel() { return wheel(6, 8); }
 static std::string wheels() { return std::to_string(leftWheel()) + "/" + std::to_string(rightWheel()); }
 
+// simple turning physics for the fake gyro: the rotation rate follows the wheel speed difference
+// with some inertia (also after a brake)
+static bool physics = false;
+static float physicalRate = 0;  // deg/s, clockwise
+static float mounting = 1;      // -1: gyro mounted the other way round
+static float drift = 0;         // deg/s clockwise while driving forward (the car veers right)
+const float DPS_PER_PWM = 1.2;  // spin at 90 per side: (90 - -90) * 1.2 = 216 deg/s
+const float INERTIA_MS = 40;
+
 static void run(unsigned long ms) {
   for (unsigned long i = 0; i < ms; i++) {
     fake::now_us += 1000;
+    if (physics) {
+      float target = (leftWheel() - rightWheel()) * DPS_PER_PWM;  // right spin = clockwise
+      if (leftWheel() > 0 && rightWheel() > 0) {
+        target += drift;
+      }
+      physicalRate += (target - physicalRate) / INERTIA_MS;
+      fake::gyroZ = (int)(-mounting * physicalRate * 65.5);
+    }
     loop();
   }
 }
@@ -214,7 +236,7 @@ int main() {
     reset();
     send("{\"N\":102,\"D1\":1,\"D2\":150}");
     run(1000);
-    fake::gyroZ = 1310;  // 10 deg/s in the gyro's positive direction
+    fake::gyroZ = 655;   // 10 deg/s in the gyro's positive direction
     run(500);            // ~5 degrees off course
     int l = leftWheel(), r = rightWheel();
     fake::gyroZ = 0;
@@ -229,7 +251,7 @@ int main() {
     reset();
   }
   {  // gyro auto zero: an offset that appears while standing still is learned
-    fake::gyroZ = 50;  // drift: 0.4 deg/s
+    fake::gyroZ = 100;  // drift: 1.5 deg/s
     run(3000);
     send("{\"N\":102,\"D1\":1,\"D2\":150}");
     run(3000);
@@ -279,12 +301,255 @@ int main() {
     run(1000);
     check("N:101 (line tracking) is ignored", mode == STANDBY && leftWheel() == 0 && replies() == "");
   }
+  {  // turning by an angle
+    reset();
+    physics = true;
+    send("{\"N\":120,\"D1\":4,\"D2\":90,\"D3\":90,\"H\":\"t\"}");
+    run(200);
+    bool spinningRight = leftWheel() > 0 && rightWheel() < 0;
+    std::string r;
+    unsigned long t0 = millis();
+    while (r.empty() && millis() - t0 < 8000) {
+      run(10);
+      r = replies();
+    }
+    int turned = atoi(r.c_str() + 3);
+    check("N:120: right turn by 90 degrees, answer with the measured angle", spinningRight && r.rfind("{t_", 0) == 0
+          && turned >= 82 && turned <= 98 && leftWheel() == 0 && mode == STANDBY, r);
+    std::string all = r;
+    for (int i = 0; i < 3; i++) {  // the coasting after the brake is learned
+      send("{\"N\":120,\"D1\":4,\"D2\":90,\"D3\":90,\"H\":\"t\"}");
+      r.clear();
+      t0 = millis();
+      while (r.empty() && millis() - t0 < 8000) {
+        run(10);
+        r = replies();
+      }
+      all += r;
+      run(1500);
+    }
+    turned = atoi(r.c_str() + 3);
+    check("N:120: later turns are more precise (coasting learned)", turned >= 88 && turned <= 92, all);
+    send("{\"N\":120,\"D1\":3,\"D2\":30,\"D3\":150,\"H\":\"u\"}");
+    run(100);
+    bool spinningLeft = leftWheel() < 0 && rightWheel() > 0;
+    r.clear();
+    t0 = millis();
+    while (r.empty() && millis() - t0 < 8000) {
+      run(10);
+      r = replies();
+    }
+    turned = atoi(r.c_str() + 3);
+    check("N:120: short fast left turn stops close to the angle", spinningLeft && turned >= 25 && turned <= 35, r);
+    physics = false;
+    physicalRate = 0;
+    fake::gyroZ = 0;
+    send("{\"N\":120,\"D1\":4,\"D2\":90,\"D3\":90,\"H\":\"s\"}");
+    run(1000);
+    bool driving = rightWheel() < 0;
+    run(1500);
+    r = replies();
+    check("N:120: a stuck car (no rotation) stops and answers how far it got", driving && r == "{s_0}"
+          && leftWheel() == 0 && mode == STANDBY, r);
+    send("{\"N\":120,\"D1\":1,\"D2\":90}");
+    send("{\"N\":120,\"D1\":4,\"D2\":0}");
+    run(100);
+    check("N:120 with a bad direction or angle is ignored", mode == STANDBY && leftWheel() == 0 && replies() == "");
+    send("{Heartbeat}");
+    replies();
+    send("{\"N\":120,\"D1\":4,\"D2\":360,\"D3\":90,\"H\":\"w\"}");
+    run(2100);
+    check("link watchdog stops a turn too", mode == STANDBY && leftWheel() == 0);
+    replies();
+    reset();
+  }
+  {  // heading: reported with each heartbeat, clockwise degrees 0..359
+    reset();
+    physics = true;
+    auto headingNow = []() {
+      send("{Heartbeat}");
+      std::string r = replies();
+      size_t at = r.find("{Y_");
+      return at == std::string::npos ? -1 : atoi(r.c_str() + at + 3);
+    };
+    int h0 = headingNow();
+    send("{\"N\":120,\"D1\":4,\"D2\":90,\"D3\":90,\"H\":\"t\"}");
+    run(3000);
+    int h1 = headingNow();
+    send("{\"N\":120,\"D1\":3,\"D2\":180,\"D3\":90,\"H\":\"t\"}");
+    run(4000);
+    int h2 = headingNow();
+    check("heading: +90 after a right turn, -90 (= 270 more) after 180 left", h0 >= 0 && abs((h1 - h0 + 360) % 360 - 90) <= 4
+          && abs((h2 - h0 + 360) % 360 - 270) <= 6, std::to_string(h0) + " " + std::to_string(h1) + " " + std::to_string(h2));
+    linked = false;
+
+    // straight hold against a car that veers right by itself
+    auto straightRun = []() {
+      send("{\"N\":100}");
+      run(1500);
+      float start = physicalRate;
+      (void)start;
+      float before = heading() * clockwise;  // raw yaw
+      send("{\"N\":102,\"D1\":1,\"D2\":150}");
+      float worst = 0;
+      float realStart = 0, real = 0;
+      // integrate the true rotation to see where the car really goes
+      for (int i = 0; i < 3000; i++) {
+        run(1);
+        real += physicalRate / 1000;
+        worst = std::max(worst, fabsf(real - realStart));
+      }
+      send("{\"N\":102,\"D1\":9,\"D2\":0}");
+      (void)before;
+      return worst;
+    };
+    drift = 15;
+    float held = straightRun();
+    check("straight hold: a car veering right by 15 deg/s stays within 10 degrees over 3 s", held < 10,
+          std::to_string(held));
+
+    // gyro mounted the other way round: the hold would steer the wrong way until a spin shows it
+    mounting = -1;
+    fake::eeprom[0] = 0;
+    float wrong = straightRun();
+    send("{\"N\":102,\"D1\":4,\"D2\":120}");  // a spin on the spot
+    run(1500);
+    send("{\"N\":102,\"D1\":9,\"D2\":0}");
+    float fixed = straightRun();
+    check("gyro the other way round: learned from a spin, stored in EEPROM, then holds course",
+          wrong > 20 && clockwise == -1 && fake::eeprom[0] == 0xA5 && fake::eeprom[1] == 0xFF && fixed < 10,
+          std::to_string(wrong) + " -> " + std::to_string(fixed));
+    send("{\"N\":120,\"D1\":4,\"D2\":90,\"D3\":90,\"H\":\"t\"}");
+    run(3000);
+    replies();
+    mounting = 1;
+    send("{\"N\":102,\"D1\":4,\"D2\":120}");
+    run(1500);
+    send("{\"N\":102,\"D1\":9,\"D2\":0}");
+    check("... and learns it back", clockwise == 1 && fake::eeprom[1] == 1);
+    drift = 0;
+    physics = false;
+    physicalRate = 0;
+    fake::gyroZ = 0;
+    reset();
+  }
+  {  // bumping into something
+    send("{\"N\":122,\"H\":\"j\"}");
+    replies();
+    send("{\"N\":102,\"D1\":1,\"D2\":150}");
+    for (int i = 0; i < 1000; i++) {  // driving: vibration up to 0.3 g
+      fake::accelX = (i % 20 < 10 ? 1 : -1) * 2457;
+      run(1);
+    }
+    bool stillDriving = leftWheel() == 150 && replies().empty();
+    fake::accelX = -12288;  // 1.5 g: hit something
+    run(30);
+    std::string r = replies();
+    check("jolt of 1.5 g while driving: stop, {blocked}; vibration of 0.3 g does not", stillDriving && r == "{blocked}"
+          && leftWheel() == 0 && mode == STANDBY, r);
+    fake::accelX = 0;
+    send("{\"N\":102,\"D1\":1,\"D2\":150}");  // already on its way when the car stopped
+    run(300);
+    bool held = leftWheel() == 0;
+    run(300);
+    send("{\"N\":102,\"D1\":1,\"D2\":150}");
+    run(100);
+    check("after {blocked}: drive commands ignored for 0.5 s, then accepted again", held && leftWheel() > 0, wheels());
+    send("{\"N\":102,\"D1\":9,\"D2\":0}");
+    run(500);
+    send("{\"N\":122,\"H\":\"j\"}");
+    r = replies();
+    int maxJolt = atoi(r.c_str() + 3);
+    check("N:122 reports the largest jolt while driving (0.01 g)", maxJolt >= 140 && maxJolt <= 200, r);
+    send("{\"N\":121,\"D1\":0,\"H\":\"b\"}");
+    send("{\"N\":102,\"D1\":1,\"D2\":150}");
+    run(500);
+    fake::accelX = -12288;
+    run(30);
+    fake::accelX = 0;
+    check("N:121 D1 0 switches the bump stop off", leftWheel() > 0 && replies() == "{b_ok}");
+    send("{\"N\":121,\"D1\":10,\"H\":\"b\"}");
+    reset();
+    physics = true;
+    send("{\"N\":120,\"D1\":4,\"D2\":180,\"D3\":90,\"H\":\"t\"}");
+    run(500);
+    fake::accelY = 12288;
+    run(30);
+    fake::accelY = 0;
+    run(1000);
+    r = replies();
+    check("jolt during a turn: {blocked}, then the turn answers with its angle so far", r.rfind("{blocked}{t_", 0) == 0
+          && leftWheel() == 0 && mode == STANDBY, r);
+    physics = false;
+    physicalRate = 0;
+    fake::gyroZ = 0;
+    reset();
+  }
+  {  // car 2's chip: +735 at rest, clips at 0 when turning clockwise -> trimmed on the chip at start
+    fake::gyroBias = 735;
+    fake::clipAtZero = true;
+    fake::zTrim = 0;
+    gyro::init();
+    int trim = fake::zTrim;
+    reset();
+    physics = true;
+    auto realTurn = []() {
+      float real = 0;
+      send("{\"N\":120,\"D1\":4,\"D2\":90,\"D3\":90,\"H\":\"t\"}");
+      for (int i = 0; i < 4000; i++) {
+        run(1);
+        real += physicalRate / 1000;
+      }
+      replies();
+      return real;
+    };
+    float zeroed = realTurn();
+    send("{\"N\":125,\"D1\":160,\"H\":\"z\"}");  // reading 16000 at rest: room both ways
+    std::string r = replies();
+    int midTrim = fake::zTrim;
+    realTurn();  // the first good turn learns the coasting
+    float mid = realTurn();
+    check("biased chip clipping at 0: trimmed to 0 at start, but right turns still go far too far",
+          abs(trim + 367) <= 3 && zeroed > 250, "trim " + std::to_string(trim) + ", real " + std::to_string(zeroed));
+    check("N:125 D1 160: trimmed to read 16000 at rest, kept in EEPROM, right turns then correct",
+          r == "{z_ok}" && abs(midTrim - 7632) <= 70 && fake::eeprom[2] == 0xA6 && fake::eeprom[3] == (16000 >> 8)
+          && fake::eeprom[4] == (16000 & 0xFF) && fabs(mid - 90) < 6,
+          r + " trim " + std::to_string(midTrim) + ", real " + std::to_string(mid));
+    fake::eeprom[2] = 0;
+
+    // car 2's chip as it really is: 5.8 x too little, both ways
+    fake::clipAtZero = false;
+    fake::gyroSensitivity = 1 / 5.8;
+    gyro::retrim(0);
+    float weak = realTurn();
+    send("{\"N\":126,\"D1\":580,\"H\":\"k\"}");
+    r = replies();
+    realTurn();
+    float fixed = realTurn();
+    check("weak chip: right turns far too far; N:126 D1 580 (gain 5.8, kept in EEPROM) fixes it",
+          weak > 250 && r == "{k_ok}" && fake::eeprom[5] == 0xA7 && fake::eeprom[6] == (580 >> 8)
+          && fake::eeprom[7] == (580 & 0xFF) && fabs(fixed - 90) < 6,
+          "real " + std::to_string(weak) + " -> " + std::to_string(fixed));
+    gyro::setGain(1);
+    fake::gyroSensitivity = 1;
+    fake::eeprom[5] = 0;
+    physics = false;
+    physicalRate = 0;
+    fake::gyroZ = fake::gyroBias = fake::zTrim = 0;
+    fake::clipAtZero = false;
+    gyro::init();
+    reset();
+  }
   {  // without a gyro the car still drives
     fake::gyroPresent = false;
     check("no gyro found -> init() false", !gyro::init());
     send("{\"N\":102,\"D1\":1,\"D2\":100}");
     run(1000);
     check("drives straight without correction when there is no gyro", leftWheel() == 100 && rightWheel() == 100, wheels());
+    reset();
+    send("{\"N\":120,\"D1\":4,\"D2\":90,\"H\":\"g\"}");
+    run(500);
+    check("N:120 without a gyro: {g_nogyro}, no movement", replies() == "{g_nogyro}" && leftWheel() == 0);
     fake::gyroPresent = true;
   }
 

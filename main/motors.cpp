@@ -17,6 +17,7 @@ struct Side {
 
 static Side sides[2] = {{PIN_PWMB, PIN_BIN1, 0, 0, 0}, {PIN_PWMA, PIN_AIN1, 0, 0, 0}};  // left, right
 static unsigned long lastRamp = 0;
+static bool braking = false;
 
 static int sign(int v) { return (v > 0) - (v < 0); }
 
@@ -27,7 +28,7 @@ static void write() {
     analogWrite(s.pinPwm, abs(s.current));
     any = any || s.current != 0;
   }
-  digitalWrite(PIN_STBY, any ? HIGH : LOW);
+  digitalWrite(PIN_STBY, any || braking ? HIGH : LOW);  // PWM 0 with the driver on: short brake
 }
 
 void init() {
@@ -40,15 +41,28 @@ void init() {
 }
 
 void set(int left, int right) {
+  if (left != 0 || right != 0) {
+    braking = false;
+  }
   sides[0].target = constrain(left, -255, 255);
   sides[1].target = constrain(right, -255, 255);
   update();
 }
 
 void stop() {
+  braking = false;
   for (Side &s : sides) {
     s.target = s.current = 0;
   }
+  write();
+}
+
+void brake() {
+  for (Side &s : sides) {
+    s.target = s.current = 0;
+    s.pausedUntil = millis() + REVERSE_PAUSE_MS;
+  }
+  braking = true;
   write();
 }
 

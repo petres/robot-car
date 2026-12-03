@@ -16,6 +16,7 @@ void init();
 // signed speeds -255..255, positive = forward
 void set(int left, int right);
 void stop();          // both sides off at once (driver in standby, wheels coast)
+void brake();         // both sides off at once, short brake (for stopping at an angle)
 void update();        // call from loop()
 bool idle();          // both sides stopped and nothing to do
 int left();           // speeds applied right now
