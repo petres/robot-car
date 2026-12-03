@@ -1,1 +1,7 @@
 .build
+camera/wifi_secrets.h
+# arduino-cli downloads (VS Code Arduino extension)
+camera/.vscode/inventory.yaml
+camera/.vscode/*_index.json*
+camera/.vscode/packages/
+camera/.vscode/staging/

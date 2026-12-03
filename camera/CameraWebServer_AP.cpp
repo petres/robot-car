@@ -34,6 +34,14 @@
 //#define CAMERA_MODEL_AI_THINKER
 
 #include "CameraWebServer_AP.h"
+#include "wifi_secrets.h"
+
+static_assert(sizeof(WIFI_PASSWORD) > 1, "set WIFI_PASSWORD in camera/wifi_secrets.h");
+static_assert(sizeof(OTA_TOKEN) > 1, "set OTA_TOKEN in camera/wifi_secrets.h");
+
+#ifndef WIFI_TX_POWER
+#define WIFI_TX_POWER WIFI_POWER_13dBm
+#endif
 #include "camera_pins.h"
 #include "esp_system.h"
 
@@ -122,16 +130,18 @@ void CameraWebServer_AP::CameraWebServer_AP_Init(void)
   Serial.println(":----------------------------:");
   wifi_name = mac0_default + mac1_default;
 
-  WiFi.setTxPower(WIFI_POWER_19_5dBm);
-
   WiFi.mode(WIFI_STA);
-  WiFi.begin("funkfeuer", "1234567890");
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   Serial.print("Connecting to WiFi ..");
   while (WiFi.status() != WL_CONNECTED) {
     Serial.print('.');
     delay(1000);
   }
   Serial.println(WiFi.localIP());
+  // after connecting: before the Wi-Fi is started the core ignores it. Full power (19.5 dBm)
+  // draws current peaks that, together with the motors, can reset the board (brownout).
+  WiFi.setTxPower(WIFI_TX_POWER);
+  Serial.printf("RSSI %d dBm, TX power %.1f dBm\n", WiFi.RSSI(), WiFi.getTxPower() / 4.0);
 
   // WiFi.mode(WIFI_AP);
   // WiFi.softAP(mac_default, password, 9);
@@ -139,6 +149,6 @@ void CameraWebServer_AP::CameraWebServer_AP_Init(void)
   startCameraServer();
 
   Serial.print("Camera Ready! Use 'http://");
-  Serial.print(WiFi.softAPIP());
+  Serial.print(WiFi.localIP());
   Serial.println("' to connect");
 }

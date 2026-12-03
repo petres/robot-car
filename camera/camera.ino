@@ -53,6 +53,7 @@ void SocketServer_Test(void)
           if (true == readBuff.equals("{Heartbeat}"))
           {
             Heartbeat_status = true;
+            Serial2.print(readBuff); // the UNO stops driving when these stop coming, answers with the battery voltage
           }
           else
           {
@@ -203,6 +204,7 @@ void setup()
   pinMode(13, OUTPUT);
   digitalWrite(13, HIGH);
   Serial.println("Elegoo-2020...");
+  Serial.printf("reset reason: %d\n", (int)esp_reset_reason());
   Serial2.print("{Factory}");
 }
 void loop()
