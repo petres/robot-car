@@ -1,0 +1,23 @@
+[workspace]
+authors = ["Peter Reschenhofer <peter@abteil.org>"]
+channels = ["conda-forge"]
+name = "web"
+platforms = ["linux-64"]
+version = "0.1.0"
+
+[tasks]
+front = { cmd = "npm run dev", cwd = "client", description = "frontend dev server on :8000 (proxies /api to :8888)" }
+back = { cmd = "server/bin/flask.sh", description = "backend dev server on 127.0.0.1:8888" }
+prod = { cmd = "server/bin/gunicorn.sh", description = "backend with gunicorn on 127.0.0.1:8888" }
+build = { cmd = "npm run build", cwd = "client", description = "frontend production build in client/dist" }
+test-motion = { cmd = "node tests/test_motion.mjs", description = "unit tests of the client's motion control (client/src/motion.js)" }
+test-backend = { cmd = "python tests/test_backend.py", description = "backend against a fake car (ports 8899, 18100, 18180, 18181)" }
+test-ui = { cmd = "tests/run_ui.sh", description = "headless Chrome against fake car + backend + dev server (ports 8000, 8888, 9333, 181xx)" }
+
+[dependencies]
+nodejs = ">=24.9.0,<24.10"
+python = ">=3.14.0,<3.15"
+pip = ">=25.3,<26"
+requests = ">=2.32.5,<3"
+gunicorn = ">=23.0.0,<24"
+flask = ">=3.1.2,<4"

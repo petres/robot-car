@@ -1,2 +1,7 @@
 config*.json
 !config.template.json
+# pixi environments
+.pixi/*
+!.pixi/config.toml
+# test runs (config, logs, chrome profile)
+tests/.work/

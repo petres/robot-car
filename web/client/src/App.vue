@@ -1,25 +1,27 @@
 <template>
-    <router-view v-slot="{ Component }" v-if="store.getters.initialized">
-        <component :is="Component" />
-    </router-view>
+    <router-view v-if="store.getters.initialized" />
+    <div v-else class="p-4 text-xs">
+        {{ store.state.backendReachable ? 'Loading …' : 'Backend not reachable, retrying …' }}
+    </div>
 </template>
 
 <script setup>
-import { ref, computed, onMounted, watch } from "vue";
-
-import { useRouter, useRoute } from 'vue-router'
+import { onMounted, onUnmounted } from "vue";
 import { useStore } from 'vuex'
 
-const router = useRouter()
 const store = useStore()
 
-const doPolling = () => {
-    store.commit('status')
-    setTimeout(doPolling, 2000)
+let timer = null
+const poll = () => {
+    store.dispatch('pollStatus').finally(() => {
+        timer = setTimeout(poll, 2000)
+    })
 }
-doPolling()
 
 onMounted(() => {
-    store.commit('init')
-});
+    store.dispatch('init')
+    poll()
+})
+
+onUnmounted(() => clearTimeout(timer))
 </script>

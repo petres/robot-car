@@ -5,6 +5,11 @@
     },
     "stream": {
         "port": 81,
-        "path": "stream"
-    }
+        "path": "stream",
+        "control_port": 80,
+        "rotate180": true
+    },
+    "servo": false,
+    "deadman_ms": 1000,
+    "log_level": "INFO"
 }

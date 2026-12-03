@@ -1,6 +1,7 @@
 const baseConfig = require('./_base.js');
 const { merge } = require('webpack-merge');
 
+// DEV_PORT / API_PORT let a second instance (the browser test) run next to the usual one
 module.exports = merge(baseConfig, {
     mode: 'development',
     devServer: {
@@ -10,14 +11,14 @@ module.exports = merge(baseConfig, {
         open: true,
         liveReload: true,
         hot: false,
-        port: 8000,
+        port: Number(process.env.DEV_PORT) || 8000,
         allowedHosts: "all",
         proxy: [{
             context: ['/api'],
             target: {
                 host: "localhost",
                 protocol: 'http:',
-                port: 8888
+                port: Number(process.env.API_PORT) || 8888
             },
             pathRewrite: {
                 '^/api': ''

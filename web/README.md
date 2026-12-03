@@ -1,60 +1,132 @@
 # web interface
 
-as replacement for the (closed source) mobile app, we implemented a simple 
+as replacement for the (closed source) mobile app, we implemented a simple
 web interface for controlling the robot car. only this part of the repo can
 be licensed and is lincensed under the license GNU GPLv3.
 
+```
+browser ──HTTP──> server (flask, :8888) ──TCP :100──> ESP32 ──serial──> UNO (motors, servo, sensors)
+                          └──────────────HTTP :81 (MJPEG)──> ESP32 camera
+```
 
+## development
+
+[pixi](https://pixi.sh) provides python, node and the python packages (`pixi.toml`):
+
+```bash
+cd client && pixi run npm install   # once
+pixi run back                       # backend on 127.0.0.1:8888 (flask, debug)
+pixi run front                      # frontend on :8000, proxies /api to :8888
+```
+
+`server/instance/config.json` holds the car's address (template:
+`config.template.json`, `config-ap.json` for the car's own access point):
+
+| key | meaning |
+|---|---|
+| `host` | car (ESP32) address |
+| `api.port` | TCP port of the ESP32's message relay (100) |
+| `stream.port`, `stream.path` | MJPEG stream (81, `stream`) |
+| `stream.control_port` | camera settings endpoint `/control` (80) |
+| `stream.rotate180` | flip the picture on the camera after connecting (car mount is upside down) |
+| `servo` | the car has a camera servo: servo buttons and keys on the page, `/look` in the simple API (false) |
+| `deadman_ms` | stop the car when the browser that drives it has not pinged for this long (1000) |
+| `log_level`, `log_dir` | log file `robot-car.log` (rotated, 3 × 1 MB), default dir `instance/` |
+
+`ROBOT_CAR_CONFIG=/path/config.json` overrides the config file.
 
 ## client (frontend)
 
-stack: js, webpack, vue, tailwind
+stack: js, webpack, vue, vuex, tailwind
 
-### install
+- `/` full screen camera with joystick (bottom right), camera servo buttons; arrow keys
+  drive (two keys = diagonal), `a`/`s` turn the camera
+- `/detail` connect/disconnect, buttons, speed slider, distance sensor, direct messages,
+  replies from the car, camera board status (uptime, last reset reason, Wi-Fi signal)
+- `src/drive.js` holds the driving logic for both pages; `src/motion.js` shapes the commands:
+  - soft start: speed rises by at most 20 per command, one command per 80 ms (0 → 120 in
+    about 0.5 s); slowing down and stopping happen at once
+  - a change that turns a motor the other way (forward → backward, forward → spin) sends
+    stop, waits 200 ms, then starts softly
+  - the same command is not sent twice in a row
 
-``` {bash}
-cd client
-npm install
-```
-
-
-### run
-
-``` {bash}
-npm run dev
-```
+  Current peaks from full-speed starts and reversals can brown out the camera board (it
+  reboots and the connection drops); the detail page shows `last reset: brownout` in red then.
 
 ## server (backend)
 
 stack: python, flask
 
-the server sends after connecting heartbeats to the robot. for this (and other) messages,
-like in the original firmware, an invalid json format is used. 
-two threads are used for communication, one for sending, one for receiving 
-messages. another thread reads the webcam.
+- `robot.py`: TCP connection to the ESP32. Messages are `{...}` (JSON for commands,
+  `{Heartbeat}` both ways every second; the ESP32 stops the car after 3 missed heartbeats).
+  One thread sends (heartbeats + queued commands), one receives and splits the byte stream
+  into messages.
+- `camera.py`: reads the MJPEG stream in a thread and keeps the latest frame; `/stream`
+  passes on each new frame once.
+- `api.py`: endpoints, all under `/api` behind the proxy:
 
+| endpoint | |
+|---|---|
+| `GET /status` | `is_alive`, `is_streaming`, `moving`, `deadman_stops`, `battery_v` (UNO's answer to heartbeats), last 20 `received` messages |
+| `GET /config` | the config |
+| `POST /connect`, `POST /disconnect` | car first, then camera (a missing camera does not block the car) |
+| `POST /send` `{message, client, seq}` | queue a message; per client, a `seq` not higher than the last one is dropped (`dropped: true`), so a late move cannot overtake a stop |
+| `POST /ping` `{client}` | keepalive; the page sends one every 250 ms |
+| `GET /stream`, `GET /img` | camera (MJPEG / single JPEG) |
+| `GET /board` | camera board: `reset_reason`, `uptime_s`, `rssi`, `tx_power_dbm` (its `/status`); also logged on connect |
+| `GET /log` | log file |
 
-### install
+### simple API for scripts and LLM agents
 
-We are using virtual envirements, so:
+`server/simple.py`: plain GET calls `/photo` (fresh JPEG), `/move?dir=…&ms=…&speed=…` (drive for a
+while with soft start, then stop), `/stop` and, with config `servo`, `/look?angle=…`; they connect by
+themselves. Documentation for the agent: [API.md](API.md), also served at `/` of the backend.
 
-``` {bash}
-cd server
-python -m venv venv
-. venv/bin/activate
-pip install -r requirements.txt
+### safety
+
+The car keeps executing the last driving command until it gets another one. It is stopped
+when:
+
+- the page sends stop: joystick released or cancelled, arrow keys released, window loses
+  focus, tab hidden, page closed
+- the server's dead-man switch fires: no ping from the client that sent the last driving
+  command for `deadman_ms` (closed laptop, lost Wi-Fi, crashed page). A driving command
+  sent without `client` (e.g. with curl) is stopped after `deadman_ms` as well.
+- the server goes away: the ESP32 stops the car after 3 s without heartbeats
+- the ESP32 hangs, reboots or loses power (brownout): the UNO stops after 2 s without a
+  message from it. Our ESP32 firmware passes the heartbeats on to the UNO, and our UNO
+  firmware (`main/`, "link watchdog") answers each with the battery voltage `{V_7.62}`.
+  The watchdog is armed by the first heartbeat and disarmed by `{"N":100}`, so an UNO
+  with this firmware still works with the original ESP32 firmware and the IR remote.
+
+## tests
+
+`tests/fakecar.py` plays the car: the ESP32's TCP relay (heartbeats, `{H_ok}` replies,
+stop after 3 missed heartbeats) and its camera (MJPEG in the firmware's format, `/control`).
+The backend and browser tests check what actually reaches it:
+
+```bash
+pixi run test-motion    # motion.js with a fake clock: ramps, reversal pause, no repeats
+pixi run test-backend   # API: ordering, dead-man switch, no replay, message splitting, stream,
+                        # car/camera offline, car that never answers
+pixi run test-ui        # headless Chrome (google-chrome-stable, or CHROME=...): keys, joystick,
+                        # ramps, reversal, touch cancel, blur, blocked pings, frozen tab,
+                        # closed tab, detail page
 ```
 
-adjust the file `server/instance/config.json` to your needs.
+Logs and config of the last run are in `tests/.work/` (git-ignored). `test-ui` runs its own
+backend and dev server on 18888/18000 (`API_PORT`/`DEV_PORT` of `client/build/dev.js`), so it
+works next to a running `back`/`front`; it also needs 9333, 18100, 18180 and 18181.
 
-### run
+## deployment (pepi)
 
-#### dev
-```
-./server/bin/flask.sh
+`config.json` next to this README (template `config.template.json`) names host and paths.
+
+```bash
+client/bin/deploy.sh   # build, rsync dist/ to the web root
+server/bin/deploy.sh   # rsync server/ (without instance/), update its venv, restart the user unit
 ```
 
-#### prod
-```
-./server/bin/gunicorn.sh
-```
+On the server the backend runs from a venv (`server/bin/venv.sh`, `requirements.txt`) as user
+unit `robot-car-api-server` (`aux/api-server.service`, gunicorn via `server/bin/gunicorn.sh`,
+one worker); Caddy serves the client and proxies `/api/*` (`aux/caddy`).

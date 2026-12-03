@@ -2,7 +2,7 @@ const HtmlWebpackPlugin = require('html-webpack-plugin');
 const { VueLoaderPlugin } = require('vue-loader')
 const webpack = require('webpack');
 
-const path = require('path')
+const path = require('path');
 const resolve = (dir) => path.join(__dirname, '..', dir)
 
 module.exports = {
@@ -16,7 +16,12 @@ module.exports = {
             use: ['style-loader', 'css-loader', 'postcss-loader'],
         }, {
             test: /\.scss$/i,
-            use: ['style-loader', 'css-loader', 'postcss-loader', "sass-loader"],
+            use: ['style-loader', 'css-loader', 'postcss-loader', {
+                loader: "sass-loader", 
+                options: {
+                    api: "modern-compiler"
+                }
+            }],
         }, {
             test: /\.vue$/i,
             use: 'vue-loader'
