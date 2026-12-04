@@ -20,7 +20,8 @@ const int ZERO_SPREAD = 30;        // ... with readings this close together: new
 
 static bool found = false;
 static float offset = 0, heading = 0, lastRate = 0;
-static float averageX = 0, averageY = 0, lastJolt = 0;
+static float averageX = 0, averageY = 0, lastJolt = 0, joltDx = 0, joltDy = 0;
+static uint16_t readingCount = 0;
 static bool averaged = false;
 static unsigned long lastRead = 0, lastMicros = 0;
 static long zeroSum = 0;
@@ -143,7 +144,10 @@ void update(bool still) {
     averageY = y;
     averaged = true;
   }
-  lastJolt = sqrt((x - averageX) * (x - averageX) + (y - averageY) * (y - averageY));
+  joltDx = x - averageX;
+  joltDy = y - averageY;
+  lastJolt = sqrt(joltDx * joltDx + joltDy * joltDy);
+  readingCount++;
   averageX += (x - averageX) * JOLT_AVERAGE;
   averageY += (y - averageY) * JOLT_AVERAGE;
   unsigned long now = micros();
@@ -178,6 +182,9 @@ void update(bool still) {
 float yaw() { return heading; }
 float rate() { return lastRate; }
 float jolt() { return lastJolt; }
+float joltX() { return joltDx; }
+float joltY() { return joltDy; }
+uint16_t readings() { return readingCount; }
 bool ok() { return found; }
 
 void setRestTarget(int target) { restTarget = target; }

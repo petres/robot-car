@@ -17,6 +17,7 @@ struct Side {
 
 static Side sides[2] = {{PIN_PWMB, PIN_BIN1, 0, 0, 0}, {PIN_PWMA, PIN_AIN1, 0, 0, 0}};  // left, right
 static unsigned long lastRamp = 0;
+static unsigned long jumpedAt = 0;
 static bool braking = false;
 
 static int sign(int v) { return (v > 0) - (v < 0); }
@@ -51,6 +52,7 @@ void set(int left, int right) {
 
 void stop() {
   braking = false;
+  jumpedAt = millis();
   for (Side &s : sides) {
     s.target = s.current = 0;
   }
@@ -58,6 +60,7 @@ void stop() {
 }
 
 void brake() {
+  jumpedAt = millis();
   for (Side &s : sides) {
     s.target = s.current = 0;
     s.pausedUntil = millis() + REVERSE_PAUSE_MS;
@@ -83,6 +86,9 @@ void update() {
       next = s.current + sign(s.target) * (int)min((unsigned long)room, steps);
     }
     if (next != s.current) {
+      if (s.current == 0 || next == 0 || abs(s.current) - abs(next) >= JUMP) {
+        jumpedAt = now;
+      }
       s.current = next;
       changed = true;
     }
@@ -98,5 +104,6 @@ bool idle() {
 
 int left() { return sides[0].current; }
 int right() { return sides[1].current; }
+unsigned long lastJump() { return jumpedAt; }
 
 }  // namespace motors

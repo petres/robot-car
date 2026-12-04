@@ -36,7 +36,13 @@ const unsigned long TURN_SETTLE_MS = 300;    // ... and measure the angle this l
 const unsigned long TURN_STALL_MS = 600;     // turning slower than TURN_STALL_DPS this long: stuck
 const float TURN_STALL_DPS = 10;
 const int LINE_LIFTED = 950;                 // line sensor: all three above this = lifted
-const uint8_t BUMP_DEFAULT = 10;             // stop when a jolt exceeds this many 0.1 g (N:121)
+const uint8_t BUMP_DEFAULT = 0;              // impact: stop on a jolt of this many 0.1 g (N:121; 0: off, the default:
+                                             // wall hits on car 1 gave 2.6-3.2 g, but free driving once 3.8 g too) ...
+const unsigned long BUMP_SETTLE_MS = 300;    // ... except this soon after a sudden speed change (start,
+                                             // steering, slowing down): the car jerks by itself then
+const uint8_t PUSH_DEFAULT_DEG = 10;         // pushing: driving straight, this far off course ... (N:128)
+const uint16_t PUSH_DEFAULT_MS = 400;        // ... for this long: something holds the car (free driving: < 7 degrees)
+const uint8_t PUSH_MIN_SPEED = 60;           // only from this speed on
 const unsigned long LEARN_SIGN_MS = 300;     // spinning this long the "wrong" way: gyro is mounted the other way
 const int EEPROM_MAGIC = 0, EEPROM_SIGN = 1;
 const int EEPROM_TRIM_MAGIC = 2, EEPROM_TRIM = 3;  // gyro rest target (N:125), 2 bytes
@@ -79,11 +85,19 @@ static int8_t clockwise = 1;
 static unsigned long wrongSignSince = 0;
 
 static uint8_t bumpLimit = BUMP_DEFAULT;  // 0.1 g, 0 = off
-static float joltMax = 0;
+static float joltMax = 0;                 // largest jolt the impact check saw since the last N:122
+static uint8_t pushDeg = PUSH_DEFAULT_DEG;  // 0 = off
+static uint16_t pushMs = PUSH_DEFAULT_MS;
+static bool offCourse = false;            // off course by pushDeg or more, since offCourseSince
+static unsigned long offCourseSince = 0;
+static float offCoursePeak = 0;           // largest error since offCourseSince
+const float PUSH_BACK_DEG = 2;            // turned back towards the course by this much: the hold works, start again
+static float offCourseMax = 0;            // largest course error while driving straight since the last N:122
 static unsigned long blockedAt = 0;       // last {blocked}; 0: none
-const uint16_t BLOCKED_HOLD_MS = 500;     // drive commands after {blocked} are ignored this long                 // largest jolt while driving since the last N:122
+const uint16_t BLOCKED_HOLD_MS = 500;     // drive commands after {blocked} are ignored this long
 
-static float battery = 0;
+static float battery = 0;      // smoothed
+static float batteryNow = 0;   // latest reading
 static bool lowBattery = false;
 
 static CRGB led[1];
@@ -217,19 +231,52 @@ static void startTurn(Direction d, int degrees, uint8_t s) {
   steer(d, s);
 }
 
-// a jolt while driving means the car hit something: stop and say so ({blocked}; a turn still
-// answers with its angle). Returns true if it stopped.
+// pushing against something: driving straight, the car is turned off course and the straight hold
+// cannot bring it back (the car twists against the obstacle)
+static bool pushing() {
+  bool straight = (mode == DRIVE || mode == TIMED) && (direction == FORWARD || direction == BACKWARD)
+                  && speed >= PUSH_MIN_SPEED && gyro::ok();
+  float off = straight ? fabs(heading() - course) : 0;
+  offCourseMax = max(offCourseMax, off);
+  if (pushDeg == 0 || off < pushDeg) {
+    offCourse = false;
+    return false;
+  }
+  if (!offCourse || off < offCoursePeak - PUSH_BACK_DEG) {  // after a curve the car overshoots, then comes back
+    offCourse = true;
+    offCourseSince = millis();
+    offCoursePeak = off;
+  }
+  offCoursePeak = max(offCoursePeak, off);
+  return millis() - offCourseSince >= pushMs;
+}
+
+// the car hit something (a jolt) or pushes against it: stop and say so ({blocked}{B_impact} or
+// {blocked}{B_push}; a turn still answers with its angle). Returns true if it stopped.
 static bool bumped() {
-  float jolt = gyro::jolt();
   if (!driving() || motors::idle() || (mode == TURN && turn.braking)) {
+    offCourse = false;
     return false;
   }
-  joltMax = max(joltMax, jolt);
-  if (bumpLimit == 0 || jolt * 10 < bumpLimit) {
+  const __FlashStringHelper *why = NULL;
+  if (millis() - motors::lastJump() >= BUMP_SETTLE_MS) {  // right after a speed change the car jerks by itself
+    float jolt = gyro::jolt();
+    joltMax = max(joltMax, jolt);
+    if (bumpLimit != 0 && jolt * 10 >= bumpLimit) {
+      why = F("impact");
+    }
+  }
+  if (!why && pushing()) {
+    why = F("push");
+  }
+  if (!why) {
     return false;
   }
-  Serial.print(F("{blocked}"));
-  blockedAt = millis() | 1;  // commands already on their way must not drive on into it
+  offCourse = false;
+  Serial.print(F("{blocked}{B_"));
+  Serial.print(why);
+  Serial.print('}');
+  blockedAt = millis() | 1;  // (0: none) commands already on their way must not drive on into it
   if (mode == TURN) {
     turn.rateAtBrake = 0;  // nothing to learn from this one
     turn.turnedAtBrake = fabs(gyro::yaw() - turn.start);
@@ -314,6 +361,59 @@ static void servoUpdate() {
   }
 }
 
+/* ---------- recording for tuning a stall/bump detection (N:127) ---------- */
+
+// While on and the motors run: every RECORD_MS one line
+//   {J_<left>,<right>,<vibration>,<peak>,<x>,<y>,<turn>,<battery>}
+// left/right: motor PWM now; vibration: RMS of the jolt, peak: largest jolt, x/y: mean jolt per axis
+// (signed), all in 0.01 g; turn: mean |gyro rate| in deg/s; battery: lowest reading in 0.01 V.
+// A line is skipped when the serial buffer has no room (9600 baud: never block the loop).
+const unsigned long RECORD_MS = 100;
+static bool recording = false;
+static struct {
+  unsigned long started;
+  uint16_t lastReading;
+  uint8_t n;
+  float sumSq, peak, sumX, sumY, sumRate, batteryMin;
+} rec;
+
+static void recordRestart() {
+  rec.started = millis();
+  rec.n = 0;
+  rec.sumSq = rec.peak = rec.sumX = rec.sumY = rec.sumRate = 0;
+  rec.batteryMin = 99;
+}
+
+static void record() {
+  if (!recording || motors::idle()) {
+    recordRestart();
+    return;
+  }
+  if (gyro::readings() != rec.lastReading) {
+    rec.lastReading = gyro::readings();
+    float j = gyro::jolt();
+    rec.n++;
+    rec.sumSq += j * j;
+    rec.peak = max(rec.peak, j);
+    rec.sumX += gyro::joltX();
+    rec.sumY += gyro::joltY();
+    rec.sumRate += fabs(gyro::rate());
+    rec.batteryMin = min(rec.batteryMin, batteryNow);
+  }
+  if (millis() - rec.started < RECORD_MS || rec.n == 0) {
+    return;
+  }
+  char line[56];
+  int len = snprintf(line, sizeof line, "{J_%d,%d,%d,%d,%d,%d,%d,%d}", motors::left(), motors::right(),
+                     (int)(100 * sqrt(rec.sumSq / rec.n) + 0.5), (int)(100 * rec.peak + 0.5),
+                     (int)(100 * rec.sumX / rec.n), (int)(100 * rec.sumY / rec.n), (int)(rec.sumRate / rec.n + 0.5),
+                     (int)(100 * rec.batteryMin + 0.5));
+  if (Serial.availableForWrite() >= len) {
+    Serial.print(line);
+  }
+  recordRestart();
+}
+
 /* ---------- serial protocol ---------- */
 
 // value of "key" in a flat JSON object: number (also quoted) -> true
@@ -391,7 +491,7 @@ static void handle(const char *msg) {
 
   bool moves = n == 1 || n == 2 || n == 3 || n == 4 || n == 120
                || (n == 102 && d1 >= FORWARD && d1 <= RIGHT_BACKWARD);
-  if (moves && blockedAt != 0 && millis() - blockedAt < BLOCKED_HOLD_MS) {
+  if (moves && blockedAt != 0 && (long)(millis() - blockedAt) < (long)BLOCKED_HOLD_MS) {
     if (h[0]) {
       reply(h, F("blocked"));
     }
@@ -455,13 +555,32 @@ static void handle(const char *msg) {
       startTurn((Direction)d1, d2, d3 > 0 ? clampSpeed(d3) : 90);
       break;
     }
-    case 121:  // stop on jolts above D1 x 0.1 g (0: off, default 10)
+    case 128:  // pushing: stop when driving straight D1 degrees off course (0: off) for D2 ms (default 10, 400)
+      pushDeg = constrain(d1, 0, 90);
+      if (d2 > 0) {
+        pushMs = constrain(d2, 50, 5000);
+      }
+      reply(h, F("ok"));
+      break;
+    case 121:  // impact: stop on a jolt of D1 x 0.1 g (0: off, the default)
       bumpLimit = constrain(d1, 0, 40);
       reply(h, F("ok"));
       break;
-    case 122:  // largest jolt while driving since the last N:122, in 0.01 g: {H_<n>}
-      replyNumber((int)(joltMax * 100 + 0.5));
-      joltMax = 0;
+    case 127:  // recording for tuning: D1 1 on / 0 off (see record())
+      recording = d1 == 1;
+      recordRestart();
+      reply(h, F("ok"));
+      break;
+    case 122:  // since the last N:122: largest jolt the impact check saw (0.01 g) and largest course error
+               // while driving straight (degrees): {H_<jolt>,<degrees>}
+      Serial.print('{');
+      Serial.print(h);
+      Serial.print('_');
+      Serial.print((int)(joltMax * 100 + 0.5));
+      Serial.print(',');
+      Serial.print((int)(offCourseMax + 0.5));
+      Serial.print('}');
+      joltMax = offCourseMax = 0;
       break;
     case 123: {  // gyro diagnosis: {H_<id>,<dlpf>,<gyro cfg>,<accel cfg>,<ax>,<ay>,<az>,<gx>,<gy>,<gz>,<z trim>} (raw), {H_none}
       uint8_t config[4];
@@ -601,6 +720,7 @@ static void readBattery() {
   }
   last = millis();
   float v = analogRead(PIN_VOLTAGE) * 0.0375 * 1.08;  // divider 10k/1.5k, ELEGOO's 8 % correction
+  batteryNow = v;
   battery = battery == 0 ? v : battery + (v - battery) / 16;
   if (battery < LOW_BATTERY_V) {
     if (!below) {
@@ -703,6 +823,7 @@ void loop() {
       break;
   }
   bumped();
+  record();
   learnClockwise();
   motors::update();
   gyro::update(motors::idle());

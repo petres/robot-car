@@ -56,14 +56,23 @@ First used on car 2 on 2026-12-03 (about 15 s for backup, write and verify).
   spinning disagree with the stored direction, the car switches and keeps it in EEPROM (byte 0 = 0xA5,
   byte 1 = +1 or -1).
 - **Heading:** each heartbeat is also answered with `{Y_<0..359>}`, degrees clockwise since the start.
-- **Bumps:** the accelerometer (±4 g, x and y) minus its running average is the jolt. While driving, a
-  jolt of 1 g or more (`N:121`, default 10 × 0.1 g) stops the car and sends `{blocked}`; a turn brakes
-  and still answers with its angle. For 0.5 s after that, driving commands are ignored (and answered
-  `{H_blocked}`), so commands already on their way do not push on into the obstacle. `N:122` tells the
-  largest jolt while driving since the last `N:122`, to choose the limit. Measured on car 2 (2026-12-04):
-  driving on a wooden floor reaches 0.6 g, but pressing against a cushion only 0.4 g, and the wheels
-  then stall without a jolt: soft obstacles are not detected (idea: detect the stall by the missing
-  vibration).
+- **Bumps** (`{blocked}` plus the reason `{B_push}` or `{B_impact}`; a turn brakes and still answers with
+  its angle; for 0.5 s after that, driving commands are ignored and answered `{H_blocked}`, so commands
+  already on their way do not push on into the obstacle):
+  - **Pushing (on by default):** driving straight (forward/backward, speed 60 or more), the car is
+    10° or more off course for 0.4 s (`N:128`): something holds it and twists it, and the straight
+    hold cannot bring it back. When the car turns back towards the course by 2° (the overshoot after
+    a curve), the time starts again.
+  - **Impact (off by default):** a single accelerometer reading (x/y minus its running average) over
+    the limit (`N:121`), except within 300 ms of a sudden speed change (a side starting, stopping,
+    reversing or dropping by 25 at once, as when steering): the car jerks by itself then.
+  - Measured on car 1 (2026-12-04 evening, speed 120, `N:127` recording, `.build/rec/`): wall hits are
+    one sharp reading of 2.6–3.2 g with the next one already low, and the car then twists against
+    the wall (10–35° off course within 0.5 s); a cushion gives only 1.1 g, but 16° off course after
+    2.7 s. Free driving: course error at most 6.5°, jolts usually up to 1.8 g but once 3.8 g (cause
+    unknown), so the impact check stays off. Less vibration while pushing is real but too weak to
+    tell (free driving has quiet stretches too). Car 2 (2026-12-04 night): free driving 0.6 g,
+    cushion 0.4 g.
 - **Gyro trim and gain:** at start the chip's own z offset register (0x17/0x18) is set so that the reading
   at rest is 0 (or the target from `N:125`). Car 2's chip (ID 0x68, looks genuine) read +11 °/s at rest and
   only about 1/5.8 of the real rotation, in both directions and every range: a "90°" turn went about 520°.
@@ -101,8 +110,10 @@ Messages are flat JSON objects in `{}`. `H` is an optional tag echoed in the rep
 | `N:120 D1 D2 D3` | turn on the spot by an angle: D1 3 left / 4 right, D2 degrees 1..360, D3 speed (0: 90) | `{H_<degrees turned>}` when done, `{H_nogyro}` without gyro |
 | `N:22 D1` | line sensor D1 0 left, 1 middle, 2 right | `{H_<0..1023>}` (darker = higher) |
 | `N:23` | lifted off the ground? | `{H_true}` / `{H_false}` |
-| `N:121 D1` | stop on jolts of D1 × 0.1 g or more (0: off; default 10, at most 40) | `{H_ok}` |
-| `N:122` | largest jolt while driving since the last `N:122`, in 0.01 g | `{H_<n>}` |
+| `N:121 D1` | impact: stop on a jolt of D1 × 0.1 g or more (0: off, the default; at most 40) | `{H_ok}` |
+| `N:122` | since the last `N:122`: largest jolt the impact check saw (0.01 g) and largest course error driving straight (degrees) | `{H_<jolt>,<degrees>}` |
+| `N:128 D1 D2` | pushing: stop when driving straight D1 degrees off course (0: off; default 10) for D2 ms (default 400; 0 keeps it) | `{H_ok}` |
+| `N:127 D1` | recording for tuning: D1 1 on / 0 off; while the motors run, every 100 ms `{J_<left>,<right>,<vibration rms>,<peak>,<x mean>,<y mean>,<turn °/s>,<battery 0.01 V>}` (jolts in 0.01 g; skipped if the serial buffer is full) | `{H_ok}` |
 | `N:123` | gyro diagnosis, raw: chip id, DLPF, gyro and accel config, accel xyz, gyro xyz, z offset register | `{H_<11 numbers>}` |
 | `N:124 D1` | gyro range 0..3 (±250, 500 (default), 1000, 2000 °/s) until the next start | `{H_ok}` |
 | `N:125 D1` | trim the gyro to read D1 × 100 at rest (-300..300; car standing still, takes 0.6 s), kept in EEPROM | `{H_ok}` |

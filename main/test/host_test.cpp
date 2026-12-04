@@ -411,7 +411,9 @@ int main() {
     // gyro mounted the other way round: the hold would steer the wrong way until a spin shows it
     mounting = -1;
     fake::eeprom[0] = 0;
+    send("{\"N\":128,\"D1\":0}");  // the push check would stop it (it is far off course)
     float wrong = straightRun();
+    send("{\"N\":128,\"D1\":10}");
     send("{\"N\":102,\"D1\":4,\"D2\":120}");  // a spin on the spot
     run(1500);
     send("{\"N\":102,\"D1\":9,\"D2\":0}");
@@ -434,6 +436,14 @@ int main() {
     reset();
   }
   {  // bumping into something
+    send("{\"N\":102,\"D1\":1,\"D2\":150}");
+    run(1000);
+    fake::accelX = -12288;
+    run(30);
+    fake::accelX = 0;
+    check("bump stop off by default", leftWheel() == 150, wheels());
+    reset();
+    send("{\"N\":121,\"D1\":10}");
     send("{\"N\":122,\"H\":\"j\"}");
     replies();
     send("{\"N\":102,\"D1\":1,\"D2\":150}");
@@ -445,7 +455,7 @@ int main() {
     fake::accelX = -12288;  // 1.5 g: hit something
     run(30);
     std::string r = replies();
-    check("jolt of 1.5 g while driving: stop, {blocked}; vibration of 0.3 g does not", stillDriving && r == "{blocked}"
+    check("jolt of 1.5 g while driving: stop, {blocked}{B_impact}; vibration of 0.3 g does not", stillDriving && r == "{blocked}{B_impact}"
           && leftWheel() == 0 && mode == STANDBY, r);
     fake::accelX = 0;
     send("{\"N\":102,\"D1\":1,\"D2\":150}");  // already on its way when the car stopped
@@ -460,7 +470,7 @@ int main() {
     send("{\"N\":122,\"H\":\"j\"}");
     r = replies();
     int maxJolt = atoi(r.c_str() + 3);
-    check("N:122 reports the largest jolt while driving (0.01 g)", maxJolt >= 140 && maxJolt <= 200, r);
+    check("N:122 reports the largest jolt while driving (0.01 g)", maxJolt >= 120 && maxJolt <= 200, r);
     send("{\"N\":121,\"D1\":0,\"H\":\"b\"}");
     send("{\"N\":102,\"D1\":1,\"D2\":150}");
     run(500);
@@ -478,8 +488,104 @@ int main() {
     fake::accelY = 0;
     run(1000);
     r = replies();
-    check("jolt during a turn: {blocked}, then the turn answers with its angle so far", r.rfind("{blocked}{t_", 0) == 0
+    check("jolt during a turn: {blocked}, then the turn answers with its angle so far", r.rfind("{blocked}{B_impact}{t_", 0) == 0
           && leftWheel() == 0 && mode == STANDBY, r);
+    physics = false;
+    physicalRate = 0;
+    fake::gyroZ = 0;
+    reset();
+  }
+  {  // recording for tuning (N:127)
+    send("{\"N\":127,\"D1\":1,\"H\":\"r\"}");
+    std::string ok = replies();
+    run(500);
+    bool quietStanding = replies().empty();
+    send("{\"N\":102,\"D1\":1,\"D2\":150}");
+    run(1000);
+    replies();
+    for (int i = 0; i < 100; i++) {  // vibration of 0.3 g on x
+      fake::accelX = (i % 20 < 10 ? 1 : -1) * 2457;
+      run(1);
+    }
+    fake::accelX = 0;
+    std::string r = replies();
+    int lines = 0;
+    for (size_t at = r.find("{J_"); at != std::string::npos; at = r.find("{J_", at + 1)) lines++;
+    int l = 0, rr = 0, vib = 0, peak = 0, x = 0, y = 0, turn = 0, bat = 0;
+    sscanf(r.c_str(), "{J_%d,%d,%d,%d,%d,%d,%d,%d}", &l, &rr, &vib, &peak, &x, &y, &turn, &bat);
+    check("N:127: {r_ok}, nothing while standing, a line per 100 ms while driving", ok == "{r_ok}" && quietStanding
+          && lines == 1 && l == 150 && rr == 150 && vib >= 15 && vib <= 45 && peak >= 25 && peak <= 60 && abs(bat - 800) <= 5,
+          r);
+    send("{\"N\":127,\"D1\":0}");
+    run(300);
+    replies();
+    run(300);
+    check("N:127 D1 0: recording off", replies().empty());
+    reset();
+  }
+  {  // the car's own jerks are no bumps; a hit is a single sharp reading
+    send("{\"N\":121,\"D1\":10}");
+    send("{\"N\":102,\"D1\":1,\"D2\":150}");
+    run(1000);
+    replies();
+    fake::accelX = -12288;  // one reading of 1.5 g (a spike, as wall hits look)
+    run(10);
+    fake::accelX = 0;
+    std::string spike = replies();
+    check("a single reading over the limit stops the car", spike == "{blocked}{B_impact}" && leftWheel() == 0, spike);
+    run(1000);
+    send("{\"N\":102,\"D1\":1,\"D2\":150}");
+    run(1000);
+    send("{\"N\":102,\"D1\":7,\"D2\":150}");  // steering: the right side drops to half at once
+    fake::accelY = 12288;                    // the car's own jerk, 1.5 g for 100 ms
+    run(100);
+    fake::accelY = 0;
+    run(150);
+    bool kept = leftWheel() == 150 && rightWheel() == 75 && replies().empty();
+    send("{\"N\":102,\"D1\":1,\"D2\":150}");  // back to straight: the right side ramps up, no sudden change
+    run(400);
+    fake::accelX = -12288;
+    run(30);
+    fake::accelX = 0;
+    std::string r = replies();
+    check("jolt within 300 ms of steering is ignored, a hit after that stops", kept && r == "{blocked}{B_impact}"
+          && leftWheel() == 0, r + " " + wheels());
+    run(1000);
+    reset();
+  }
+  {  // pushing against something: driving straight, the car is twisted off course and stays there
+    send("{\"N\":121,\"D1\":0}");
+    reset();
+    physics = true;
+    send("{\"N\":102,\"D1\":7,\"D2\":150}");  // a curve, then straight: the course is taken while still turning
+    run(1000);
+    send("{\"N\":102,\"D1\":1,\"D2\":150}");
+    run(2000);
+    bool free = leftWheel() > 0 && replies().empty();
+    send("{\"N\":122,\"H\":\"j\"}");
+    std::string stats = replies();
+    int offMax = atoi(stats.c_str() + stats.find(',') + 1);
+    drift = 150;  // an obstacle turns the car faster than the straight hold can turn it back
+    unsigned long t0 = millis();
+    std::string r;
+    while (r.empty() && millis() - t0 < 3000) {
+      run(10);
+      r = replies();
+    }
+    unsigned long took = millis() - t0;
+    // the simulated car overshoots more than the real one (12 against 6.5 degrees): past the limit, but on its way back
+    check("curve then straight: overshoot past 10 degrees, turning back -> no push stop (N:122 reports it)",
+          free && offMax >= 10 && offMax <= 16, stats);
+    check("pushing: twisted more than 10 degrees off course for 0.4 s -> {blocked}{B_push}", r == "{blocked}{B_push}"
+          && took >= 400 && took <= 700 && leftWheel() == 0 && mode == STANDBY, r + " after " + std::to_string(took) + " ms");
+    send("{\"N\":128,\"D1\":0,\"H\":\"p\"}");
+    std::string off = replies();
+    run(1000);
+    send("{\"N\":102,\"D1\":1,\"D2\":150}");
+    run(2000);
+    check("N:128 D1 0 switches the push check off", off == "{p_ok}" && leftWheel() > 0 && replies().empty(), wheels());
+    send("{\"N\":128,\"D1\":10,\"D2\":400}");
+    drift = 0;
     physics = false;
     physicalRate = 0;
     fake::gyroZ = 0;

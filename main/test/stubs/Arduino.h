@@ -46,6 +46,7 @@ class __FlashStringHelper;
 
 struct FakeSerial {
   void begin(long) {}
+  int availableForWrite() { return 63; }
   int available() { return (int)fake::serialIn.size(); }
   int read() {
     if (fake::serialIn.empty()) return -1;

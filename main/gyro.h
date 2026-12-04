@@ -13,6 +13,9 @@ void update(bool still);   // call from loop(); still: the motors are off
 float yaw();               // degrees since start, same sign as in the ELEGOO firmware (the steering correction relies on it)
 float rate();              // degrees per second, latest reading (same sign as yaw())
 float jolt();              // g: horizontal acceleration minus its recent average, latest reading
+float joltX();             // g: the latest jolt per axis, signed (x, y of the chip)
+float joltY();
+uint16_t readings();       // counts the readings (one every 10 ms), to tell a new one
 bool ok();
 void setRestTarget(int target);  // before init(): raw reading at rest to trim the chip to (default 0)
 bool retrim(int target);         // trim again now (the car must stand still, takes ~0.5 s)

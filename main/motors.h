@@ -11,6 +11,7 @@ namespace motors {
 
 const uint8_t RAMP_MS = 4;
 const uint16_t REVERSE_PAUSE_MS = 150;
+const uint8_t JUMP = 25;  // a side slowing down by this much at once counts as a sudden change
 
 void init();
 // signed speeds -255..255, positive = forward
@@ -21,6 +22,9 @@ void update();        // call from loop()
 bool idle();          // both sides stopped and nothing to do
 int left();           // speeds applied right now
 int right();
+// millis() of the last sudden change: a side starting, stopping, reversing or slowing down by JUMP
+// or more at once (steering); the car jerks then by itself
+unsigned long lastJump();
 
 }  // namespace motors
 
