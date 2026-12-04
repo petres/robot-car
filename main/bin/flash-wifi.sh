@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build the UNO firmware and flash it over Wi-Fi through the car's ESP32 (camera/uno_flash.h).
-# The current firmware is read back into .build/ first (backup).
-# usage: main/bin/flash-wifi.sh <esp32 ip> [file.hex]     e.g. main/bin/flash-wifi.sh 192.168.123.52
+# The current firmware is read back into .build/ first (backup; NO_BACKUP=1 skips it: reading back
+# over Wi-Fi breaks off now and then, writing has not so far).
+# usage: [NO_BACKUP=1] main/bin/flash-wifi.sh <esp32 ip> [file.hex]     e.g. main/bin/flash-wifi.sh 192.168.123.52
 # You press the reset button on the UNO's shield when asked; the shield switch stays on "cam".
 set -euo pipefail
 IP=${1:?usage: $0 <esp32 ip> [file.hex]}
@@ -20,6 +21,8 @@ if [ -z "$HEX" ]; then
     HEX=$ROOT/.build/uno/main.ino.hex
 fi
 BACKUP=$ROOT/.build/uno-$IP-backup-$(date +%F-%H%M%S).hex
+READ=(-U "flash:r:$BACKUP:i")
+[ -n "${NO_BACKUP:-}" ] && READ=()
 
 state() { curl -fsS --max-time 5 "$HTTP/uno-flash" | sed -n 's/.*"state":"\([a-z]*\)".*/\1/p'; }
 
@@ -35,11 +38,11 @@ while :; do
 done
 
 if ! "$AVR/bin/avrdude" -C "$AVR/etc/avrdude.conf" -p atmega328p -c arduino -P "net:$NET" \
-    -U "flash:r:$BACKUP:i" -U "flash:w:$HEX:i"; then
+    "${READ[@]}" -U "flash:w:$HEX:i"; then
     sleep 1
     echo "avrdude failed; ESP32 trace: $(curl -fsS --max-time 5 "$HTTP/uno-flash")" >&2
     exit 1
 fi
-echo "old firmware saved in $BACKUP"
+[ -n "${NO_BACKUP:-}" ] || echo "old firmware saved in $BACKUP"
 sleep 1
 echo "ESP32: $(state)"
