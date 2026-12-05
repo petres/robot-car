@@ -32,6 +32,15 @@ pixi run front                      # frontend on :8000, proxies /api to :8888
 | `stream.controls` | more camera settings sent after connecting, e.g. `{"gainceiling": 4, "aec2": 1}` for dark rooms (names as in the ESP32's `/control`: `gainceiling` 0..6, `aec2` night exposure, `ae_level` -2..2, `brightness` -2..2, `quality`, `framesize`) |
 | `servo` | the car has a camera servo: servo buttons and keys on the page, `/look` in the simple API (false) |
 | `deadman_ms` | stop the car when the browser that drives it has not pinged for this long (1000) |
+| `line_sensor` | the car's line sensor is connected: line readout on the detail page (true) |
+| `uno` | per-car settings for the UNO, sent after connecting and again when the UNO restarts (`{ready}`), one at a time, each waiting for its answer; read back with `N:131`, shown in `/status` as `uno_settings` and on the detail page. Keys (all optional, unknown keys are an error): |
+| `uno.gyro_gain` | gyro gain for a chip that reads too little (car 2: 5.8), `N:126`, also kept in EEPROM |
+| `uno.gyro_sign` | gyro direction 1 / -1 (no more learning from spins) or 0 (learn), `N:129`, EEPROM |
+| `uno.straight_kp`, `uno.straight_ki` | straight hold: PWM steps per degree off course (2) and per degree-second (0: off), `N:130` |
+| `uno.push_deg`, `uno.push_ms` | push stop: this far off course driving straight for this long (10, 400; deg 0: off), `N:128` |
+| `uno.impact_g` | impact stop on a jolt of this many g (0: off, the default), `N:121` |
+| `uno.gyro_range` | 0..3: ±250, 500 (default), 1000, 2000 °/s, `N:124` |
+| `uno.gyro_rest` | trim the chip to read this × 100 at rest, `N:125` (sent last: blocks the UNO for ~0.7 s, the car must stand still); EEPROM |
 | `log_level`, `log_dir` | log file `robot-car.log` (rotated, 3 × 1 MB), default dir `instance/` |
 
 `ROBOT_CAR_CONFIG=/path/config.json` overrides the config file.
@@ -70,7 +79,7 @@ stack: python, flask
 
 | endpoint | |
 |---|---|
-| `GET /status` | `is_alive`, `is_streaming`, `moving`, `deadman_stops`, `battery_v` (UNO's answer to heartbeats), last 20 `received` messages |
+| `GET /status` | `is_alive`, `is_streaming`, `moving`, `deadman_stops`, `battery_v` (UNO's answer to heartbeats), `heading_deg`, `uno_settings` (`state` none/pending/ok/failed, `errors`, `uno`: the settings read back), `uno_restarts`, last 20 `received` messages |
 | `GET /config` | the config |
 | `POST /connect`, `POST /disconnect` | car first, then camera (a missing camera does not block the car) |
 | `POST /send` `{message, client, seq}` | queue a message; per client, a `seq` not higher than the last one is dropped (`dropped: true`), so a late move cannot overtake a stop |

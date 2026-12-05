@@ -4,10 +4,15 @@ The ESP32 sends `{Heartbeat}` every second and drops the connection (and stops t
 car with `{"N":100}`) when it misses 3 of ours. That only covers this server going
 away, not the browser, so a dead-man switch here stops the car when the browser that
 last sent a driving command stops pinging.
+
+Per-car UNO settings (config "uno": gyro gain and direction, straight hold, bump checks) are
+sent after connecting and again whenever the UNO says {ready} (it restarted and lost them).
 """
+import itertools
 import json
 import logging
 import queue
+import re
 import socket
 import threading
 import time
@@ -20,6 +25,9 @@ STOP = '{"N":100}'  # firmware: clear all functions, standby
 VOLTAGE_PREFIX = '{V_'  # our UNO firmware answers each heartbeat with the battery voltage: {V_7.62}
 HEADING_PREFIX = '{Y_'  # ... and the gyro heading, degrees clockwise 0..359: {Y_270}
 BLOCKED = '{blocked}'   # the UNO stopped by itself: it bumped into something
+READY = '{ready}'       # the UNO (re)started
+SETTINGS_TAG = re.compile(r'^\{(cfg\d+)_(.*)\}$')  # answers to the settings, tagged cfg<n>
+SETTING_TIMEOUT = 2.0   # s per setting (N:125 blocks the UNO for about 0.7 s)
 
 MOVING_COMMANDS = {1, 2, 3, 4, 102, 120}  # motor control, car control, rocker, turn by an angle
 STOPPING_COMMANDS = {100, 110}
@@ -58,6 +66,64 @@ def moving_after(cmd):
     return None
 
 
+UNO_KEYS = {'gyro_gain', 'gyro_sign', 'gyro_range', 'gyro_rest', 'straight_kp', 'straight_ki',
+            'push_deg', 'push_ms', 'impact_g'}
+
+
+def uno_settings(uno):
+    """UNO commands for the config's "uno" section, as (name, command) in sending order.
+
+    gyro_gain (N:126, x100, EEPROM), gyro_sign 1/-1/0 = learn (N:129, EEPROM), gyro_range 0..3 (N:124),
+    straight_kp / straight_ki (N:130, x10), push_deg / push_ms (N:128), impact_g (N:121, x10; 0 off),
+    gyro_rest (N:125, raw reading / 100 at rest; last: it blocks the UNO for ~0.7 s and needs the car
+    standing still). Unknown keys raise ValueError, so a typo does not go unnoticed.
+    """
+    uno = uno or {}
+    unknown = set(uno) - UNO_KEYS
+    if unknown:
+        raise ValueError(f'unknown "uno" settings: {", ".join(sorted(unknown))} (known: {", ".join(sorted(UNO_KEYS))})')
+    commands = []
+    if 'gyro_range' in uno:
+        commands.append(('gyro_range', {'N': 124, 'D1': int(uno['gyro_range'])}))
+    if 'gyro_gain' in uno:
+        commands.append(('gyro_gain', {'N': 126, 'D1': round(float(uno['gyro_gain']) * 100)}))
+    if 'gyro_sign' in uno:
+        sign = int(uno['gyro_sign'])
+        if sign not in (-1, 0, 1):
+            raise ValueError(f'gyro_sign must be 1, -1 or 0 (learn), got {sign}')
+        commands.append(('gyro_sign', {'N': 129, 'D1': sign}))
+    if 'straight_kp' in uno or 'straight_ki' in uno:
+        commands.append(('straight', {'N': 130, 'D1': round(float(uno.get('straight_kp', 2)) * 10),
+                                      'D2': round(float(uno.get('straight_ki', 0)) * 10)}))
+    if 'push_deg' in uno or 'push_ms' in uno:
+        commands.append(('push', {'N': 128, 'D1': int(uno.get('push_deg', 10)), 'D2': int(uno.get('push_ms', 400))}))
+    if 'impact_g' in uno:
+        commands.append(('impact', {'N': 121, 'D1': round(float(uno['impact_g']) * 10)}))
+    if 'gyro_rest' in uno:
+        commands.append(('gyro_rest', {'N': 125, 'D1': int(uno['gyro_rest'])}))
+    return commands
+
+
+SETTINGS_FIELDS = ('gyro_gain', 'gyro_sign', 'gyro_learning', 'straight_kp', 'straight_ki', 'push_deg', 'push_ms',
+                   'impact_g', 'gyro_rest', 'gyro_range', 'turn_coast_ms')
+SETTINGS_SCALE = {'gyro_gain': 100, 'straight_kp': 10, 'straight_ki': 10, 'impact_g': 10}
+
+
+def parse_settings(value):
+    """The UNO's N:131 answer as a dict (None if it does not look like one)."""
+    try:
+        numbers = [int(v) for v in value.split(',')]
+    except (AttributeError, ValueError):
+        return None
+    if len(numbers) != len(SETTINGS_FIELDS):
+        return None
+    out = {}
+    for name, n in zip(SETTINGS_FIELDS, numbers):
+        out[name] = n / SETTINGS_SCALE[name] if name in SETTINGS_SCALE else n
+    out['gyro_learning'] = bool(out['gyro_learning'])
+    return out
+
+
 def split_messages(buffer):
     """Split received text into complete `{...}` messages and the unfinished rest.
 
@@ -79,7 +145,8 @@ def split_messages(buffer):
 
 class Robot:
     def __init__(self, host, port, heartbeat_period=1.0, alive_timeout=2.5,
-                 deadman_timeout=1.0, connect_timeout=3.0):
+                 deadman_timeout=1.0, connect_timeout=3.0, uno=None):
+        self.settings = uno_settings(uno)
         self.host = host
         self.port = port
         self.heartbeat_period = heartbeat_period
@@ -108,6 +175,13 @@ class Robot:
         self._heading_cond = threading.Condition()
         self.stopped_at = 0.0  # monotonic time the car was last told to stop (or stopped by itself)
 
+        self.uno_restarts = 0     # {ready} seen while connected
+        self._settings_state = {'state': 'none' if not self.settings else 'pending'}
+        self._settings_run = 0    # a newer run ends an older one
+        self._tags = itertools.count(1)
+        self._replies = {}        # cfg<n> -> answer
+        self._reply_cond = threading.Condition()
+
     # -- state ------------------------------------------------------------
 
     def is_connected(self):
@@ -128,6 +202,8 @@ class Robot:
             'deadman_stops': self.deadman_stops,
             'battery_v': self.battery_voltage(),
             'heading_deg': self.heading(),
+            'uno_settings': dict(self._settings_state),
+            'uno_restarts': self.uno_restarts,
         }
 
     def battery_voltage(self):
@@ -181,6 +257,8 @@ class Robot:
                 self._driver = None
                 self._moving = False
             self._last_heartbeat = None
+            with self._reply_cond:
+                self._replies.clear()  # late answers from an earlier connection
             self._sock, self._stop, self._send_q = sock, stop, send_q
             self._threads = [
                 threading.Thread(target=self._recv_loop, args=(sock, stop), name='robot-recv', daemon=True),
@@ -188,6 +266,51 @@ class Robot:
             ]
             for t in self._threads:
                 t.start()
+            self._apply_settings_later('connected')
+
+    # -- per-car settings -------------------------------------------------
+
+    def _apply_settings_later(self, why):
+        """Send the settings in a thread (they wait for the UNO's answers). Call with _lock held or from recv."""
+        if not self.settings:
+            return
+        self._settings_run += 1
+        run, stop, send_q = self._settings_run, self._stop, self._send_q
+        threading.Thread(target=self._apply_settings, args=(run, stop, send_q, why), name='robot-settings',
+                         daemon=True).start()
+
+    def _request(self, stop, send_q, command, timeout):
+        """Send a command tagged cfg<n> and wait for its answer; None on timeout or disconnect."""
+        tag = f'cfg{next(self._tags)}'
+        send_q.put(json.dumps({**command, 'H': tag}, separators=(',', ':')) + '\n')
+        deadline = time.monotonic() + timeout
+        with self._reply_cond:
+            while tag not in self._replies and not stop.is_set():
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return None
+                self._reply_cond.wait(min(left, 0.2))
+            return self._replies.pop(tag, None)
+
+    def _apply_settings(self, run, stop, send_q, why):
+        """One message at a time: the UNO's receive buffer holds only 64 bytes, and N:125 blocks it."""
+        self._settings_state = {'state': 'pending'}
+        errors = []
+        for name, command in self.settings:
+            if stop.is_set() or run != self._settings_run:
+                return
+            answer = self._request(stop, send_q, command, SETTING_TIMEOUT)
+            if answer != 'ok':
+                errors.append(f'{name}: {answer or "no answer (older UNO firmware?)"}')
+        if stop.is_set() or run != self._settings_run:
+            return
+        readback = parse_settings(self._request(stop, send_q, {'N': 131}, SETTING_TIMEOUT))
+        self._settings_state = {'state': 'failed' if errors else 'ok', 'errors': errors, 'uno': readback,
+                                'time': time.time()}
+        if errors:
+            logger.warning('UNO settings (%s): %s', why, '; '.join(errors))
+        else:
+            logger.info('UNO settings sent (%s): %s', why, readback)
 
     def disconnect(self):
         with self._lock:
@@ -316,7 +439,17 @@ class Robot:
                     with self._heading_cond:
                         self._heading = heading
                         self._heading_cond.notify_all()
+                elif SETTINGS_TAG.match(m):
+                    tag, value = SETTINGS_TAG.match(m).groups()
+                    with self._reply_cond:
+                        self._replies[tag] = value
+                        self._reply_cond.notify_all()
                 else:
+                    if m == READY:
+                        self.uno_restarts += 1
+                        logger.warning('the UNO restarted ({ready}): heading back to 0, sending the settings again')
+                        if self._stop is stop:
+                            self._apply_settings_later('UNO restarted')
                     if m == BLOCKED:
                         logger.warning('the car bumped into something and stopped')
                         with self._state_lock:

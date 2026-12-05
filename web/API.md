@@ -13,7 +13,7 @@ weak battery or a current peak can do that), calls wait up to 10 s for it to com
 
 | call | what it does |
 |---|---|
-| `GET /photo` | a picture taken just now (JPEG), from the camera at the front of the car; right after a move it waits until the car has rested for 0.7 s, so the picture is sharp |
+| `GET /photo?res=medium` | a picture taken just now (JPEG), from the camera at the front of the car; right after a move it waits until the car has rested for 0.7 s, so the picture is sharp. `res`: see below |
 | `GET /move?dir=forward&ms=500&speed=100` | drive, then stop. Answers when the car has stopped. |
 | `GET /turn?dir=left&deg=90` | turn on the spot by an angle, measured by the car's gyro. Answers when done. |
 | `GET /scan?n=8` | look around: `n` photos (2 to 12), turning right by 360/`n` degrees between them |
@@ -31,12 +31,22 @@ weak battery or a current peak can do that), calls wait up to 10 s for it to com
   spot run at 60 % of it. The car starts softly, reaching full speed after up to 1 s.
 
 - `photo=1`: take a sharp photo once the car has stopped; the answer links it as `photo`
+- `res`: resolution of that photo, see below
 
 Answer: `{"valid": true, "dir": "forward", "ms": 503, "speed": 100, "interrupted": false, "blocked": false,
 "heading_deg": 87}` (with `photo=1` also `"photo": "/shots/12.jpg"`, relative to the base URL).
 
-`blocked: true`: the car bumped into something and stopped by itself (it feels the jolt). Back off
-or turn before driving on. A soft obstacle, or pushing slowly against one, may not be noticed.
+`blocked: true`: the car ran into something and stopped by itself: driving straight, the obstacle
+twisted it off course and held it there. Back off or turn before driving on. A head-on hit on a
+flat wall does not twist the car and is usually **not** noticed, so check the photo: a wall filling
+the picture, or a picture that did not change after a move, means the car is stuck.
+
+`res` (for `/photo`, and for `/move`, `/turn`, `/scan` photos):
+
+- `low`: 640 × 480, the smallest file; enough to see where walls and doorways are
+- `medium` (default): 800 × 600, the live stream's own picture, the quickest
+- `high`: 1600 × 1200, much more detail (small or distant things, text); takes about 1–2 s longer,
+  because the camera switches its mode and lets the exposure settle first
 
 `/turn` parameters:
 
@@ -48,16 +58,16 @@ or turn before driving on. A soft obstacle, or pushing slowly against one, may n
 Answer: `{"valid": true, "dir": "left", "deg": 90, "turned": 88, "speed": 90, "ms": 1210, "interrupted": false,
 "blocked": false, "heading_deg": 359}`.
 `turned` is the angle the gyro measured after the car came to rest; it is usually within a few
-degrees of `deg` (the car learns how far it coasts after braking, so the first turn after switching
-it on is the least precise). Much less than asked means the car got stuck (it gives up when it stops
-rotating). 503 if the car has no working gyro: then use `/move` with `left`/`right`.
+degrees of `deg` (the car learns how far it coasts after braking and remembers it). Much less than
+asked means the car got stuck (it gives up when it stops rotating). After `/stop` it is the angle
+turned until then (`interrupted: true`). 503 if the car has no working gyro: then use `/move` with `left`/`right`.
 
 `heading_deg` (in `/move`, `/turn`, `/scan` and `/status`): the direction the car faces, in degrees
 clockwise from where it pointed when it was switched on (0 to 359). It drifts by a few degrees over
 minutes, so use it to compare directions within one session, not as a compass. `null` without a
 working gyro.
 
-`/scan` parameters: `n` (default 8), `speed` (as for `/turn`). It takes a photo, turns, takes the next,
+`/scan` parameters: `n` (default 8), `speed` (as for `/turn`), `res` (for all its photos). It takes a photo, turns, takes the next,
 and ends after the last photo, about 360 - 360/`n` degrees further right (one more `/turn` of 360/`n`
 brings it back to the start). Each turn aims at the next multiple of 360/`n` from the start, so small
 errors do not add up. With 8 photos it takes about 20 s.

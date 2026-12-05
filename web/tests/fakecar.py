@@ -2,12 +2,15 @@
 
 usage: fakecar.py CAR_PORT CAM_PORT CTRL_PORT [--blackhole] [--fps N]
 Prints one line per event: <t> <kind> <detail>
+The camera follows /control?var=framesize (frames of that size, as JPEG headers say).
+Answers N:131 (settings) with fixed values; {"N":999} makes it say {ready} (UNO restarted).
 The car reports a heading that follows its N:120 turns, and bumps into something ({blocked})
 0.2 s after a drive command with speed 77.
 """
 import json
 import os
 import socket
+import struct
 import sys
 import threading
 import time
@@ -34,7 +37,7 @@ def handle_car(conn):
     buf, begin = '', True
     hb_ok, hb_missed, last_hb = False, 0, time.monotonic()
     pending_reply = ''
-    turns = []  # (due, reply, degrees clockwise) of N:120 turns: answered when done, dropped by a new command
+    turns = []  # (due, tag, degrees, sign, start) of N:120 turns: answered when done or (angle so far) ended by a new command
     heading = 0
     bump_at = None
     while True:
@@ -61,18 +64,26 @@ def handle_car(conn):
                             cmd = {}
                         h = cmd.get('H')
                         if cmd.get('N') in (100, 102, 120):
+                            for _, tag, deg, sign, start in turns:  # as the UNO: an ended turn answers with the angle so far
+                                part = min(deg - 1, int((time.monotonic() - start) * 200))
+                                pending_reply += '{%s_%d}' % (tag, part)
+                                heading = (heading + sign * part) % 360
                             turns.clear()
                             bump_at = None
                         if cmd.get('N') == 102 and cmd.get('D2') == 77:
                             bump_at = time.monotonic() + 0.2
                         if cmd.get('N') == 120:  # turn: ~200 deg/s, ends 1 degree short
                             deg = cmd.get('D2', 0)
-                            turns.append((time.monotonic() + deg / 200 + 0.3, '{%s_%d}' % (h, deg - 1),
-                                          (deg - 1) * (1 if cmd.get('D1') == 4 else -1)))
+                            turns.append((time.monotonic() + deg / 200 + 0.3, h, deg, 1 if cmd.get('D1') == 4 else -1,
+                                          time.monotonic()))
                         elif cmd.get('N') == 22:  # line sensor: a value per side
                             pending_reply += '{%s_%d}' % (h, 160 + cmd.get('D1', 0))
                         elif cmd.get('N') == 23:
                             pending_reply += '{%s_false}' % h
+                        elif cmd.get('N') == 131:  # settings readout
+                            pending_reply += '{%s_580,-1,0,20,10,12,500,0,0,1,40}' % h
+                        elif cmd.get('N') == 999:  # test hook: the UNO restarts
+                            pending_reply += '{ready}'
                         else:
                             pending_reply += '{' + h + '_ok}' if h else '{ok}'
                     buf = ''
@@ -80,8 +91,8 @@ def handle_car(conn):
             pass
         for t in [t for t in turns if t[0] <= time.monotonic()]:
             turns.remove(t)
-            pending_reply += t[1]
-            heading = (heading + t[2]) % 360
+            pending_reply += '{%s_%d}' % (t[1], t[2] - 1)
+            heading = (heading + t[3] * (t[2] - 1)) % 360
         if bump_at is not None and bump_at <= time.monotonic():
             bump_at = None
             log('bump')
@@ -118,6 +129,14 @@ TRICKY = b'\xff\xd8' + b'\r\n\r\n--' + BOUNDARY + b'\r\nContent-Type: image/jpeg
 FRAME_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'server', 'assets', 'dummy-800x600.jpg')
 with open(FRAME_PATH, 'rb') as f:
     REAL = f.read()
+SIZES = {6: (320, 240), 10: (640, 480), 11: (800, 600), 15: (1600, 1200)}
+framesize = 11
+
+
+def sized_frame(width, height):
+    """A JPEG-looking frame whose start-of-frame segment says width x height."""
+    sof = b'\xff\xc0' + struct.pack('>HBHHB', 11, 8, height, width, 1) + b'\x01\x11\x00'
+    return b'\xff\xd8' + sof + b'x' * 3000 + b'\xff\xd9'
 
 
 class Cam(BaseHTTPRequestHandler):
@@ -136,6 +155,9 @@ class Cam(BaseHTTPRequestHandler):
             return
         if self.path.startswith('/control'):
             log('control', self.path)
+            if 'var=framesize' in self.path:
+                global framesize
+                framesize = int(self.path.rsplit('val=', 1)[1])
             self.send_response(200)
             self.end_headers()
             return
@@ -145,7 +167,7 @@ class Cam(BaseHTTPRequestHandler):
         n = 0
         try:
             while True:
-                frame = TRICKY if n % 2 else REAL
+                frame = (TRICKY if n % 2 else REAL) if framesize == 11 else sized_frame(*SIZES[framesize])
                 self.wfile.write(b'Content-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n' % len(frame))
                 self.wfile.write(frame)
                 self.wfile.write(b'\r\n--' + BOUNDARY + b'\r\n')

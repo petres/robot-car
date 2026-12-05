@@ -1,8 +1,14 @@
-"""Reads the ESP32's MJPEG stream (port 81) in a thread and keeps the latest frame."""
+"""Reads the ESP32's MJPEG stream (port 81) in a thread and keeps the latest frame.
+
+Photos at another resolution switch the camera's frame size for a moment (`with camera.framesize(15)`)
+and take the next frames of that size from the same stream.
+"""
 import logging
 import os
+import struct
 import threading
 import time
+from contextlib import contextmanager
 
 import requests
 
@@ -11,6 +17,29 @@ logger = logging.getLogger('camera')
 DUMMY_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'assets', 'dummy-800x600.jpg')
 JPEG_START = b'\xff\xd8'
 MAX_BUFFER = 2_000_000  # resynchronise if no frame boundary shows up in this many bytes
+
+# camera frame sizes (esp32-camera framesize_t as numbered in ESP32 Arduino core 3.x) -> JPEG width, height
+FRAMESIZES = {6: (320, 240), 8: (400, 296), 10: (640, 480), 11: (800, 600), 12: (1024, 768), 13: (1280, 720),
+              14: (1280, 1024), 15: (1600, 1200)}
+STREAM_FRAMESIZE = 11  # 800x600, unless the config's stream.controls sets "framesize"
+SETTLE_FRAMES = 2      # after a switch to another sensor mode (e.g. 1600x1200) the exposure settles over ~2 frames
+
+
+def jpeg_size(jpeg):
+    """(width, height) from a JPEG's start-of-frame segment, or None."""
+    i = 2
+    while i + 9 <= len(jpeg):
+        if jpeg[i] != 0xFF:
+            return None
+        marker = jpeg[i + 1]
+        if marker in (0xC0, 0xC1, 0xC2):
+            height, width = struct.unpack('>HH', jpeg[i + 5:i + 9])
+            return width, height
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:  # segments without a length
+            i += 2
+            continue
+        i += 2 + struct.unpack('>H', jpeg[i + 2:i + 4])[0]
+    return None
 
 
 def read_dummy():
@@ -59,6 +88,10 @@ class Camera:
         self.control_url = control_url
         self.rotate180 = rotate180
         self.controls = dict(controls or {})  # sensor settings for /control, e.g. {"gainceiling": 4}
+        self.stream_framesize = int(self.controls.get('framesize', STREAM_FRAMESIZE))
+        self._framesize = self.stream_framesize
+        self._switched = False  # the frame size differs from the one before the last switch: let the exposure settle
+        self._size_lock = threading.RLock()
         self.timeout = (connect_timeout, read_timeout)
 
         self.dummy = read_dummy()
@@ -85,6 +118,61 @@ class Camera:
         with self._cond:
             self._cond.wait_for(lambda: self._frame_id != last_id, timeout)
             return self._frame, self._frame_id
+
+    @contextmanager
+    def framesize(self, framesize):
+        """Inside: the camera sends frames of this size (FRAMESIZES); afterwards it is switched back.
+        Viewers of the stream see the other size meanwhile. Raises ConnectionError if the camera refuses."""
+        with self._size_lock:
+            previous = self._framesize
+            if framesize != previous:
+                self._set_framesize(framesize)
+            try:
+                yield
+            finally:
+                if framesize != previous:
+                    try:
+                        self._set_framesize(previous)
+                    except ConnectionError as e:
+                        logger.warning('switching the frame size back failed: %s', e)
+
+    def _set_framesize(self, framesize):
+        if not self.control_url:
+            raise ConnectionError('no control port configured')
+        try:
+            r = requests.get(self.control_url, params={'var': 'framesize', 'val': framesize}, timeout=3)
+        except requests.RequestException as e:
+            raise ConnectionError(f'camera frame size {framesize}: {e}') from e
+        if r.status_code != 200:
+            raise ConnectionError(f'camera frame size {framesize}: HTTP {r.status_code}')
+        logger.info('frame size %s %s', framesize, FRAMESIZES.get(framesize))
+        self._switched = FRAMESIZES.get(framesize, (0, 0))[0] > 800 or FRAMESIZES.get(self._framesize, (0, 0))[0] > 800
+        self._framesize = framesize
+
+    def next_frame(self, timeout=6):
+        """A frame begun after this call, at the current frame size (after a switch to or from a big
+        size also past the frames whose exposure still settles). None if none came within timeout."""
+        with self._size_lock:
+            framesize, settle = self._framesize, self._switched
+            self._switched = False
+        want = FRAMESIZES.get(framesize)
+        skip = 1 + (SETTLE_FRAMES if settle else 0)  # 1: the frame in transfer now began before this call
+        deadline = time.monotonic() + timeout
+        _, frame_id = self.wait_frame(None, 0)
+        good = 0
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            frame, new_id = self.wait_frame(frame_id, left)
+            if new_id == frame_id:
+                continue
+            frame_id = new_id
+            size = jpeg_size(frame)
+            if size == want or (size is None and framesize == self.stream_framesize):
+                good += 1
+                if good > skip:
+                    return frame
 
     def _publish(self, frame, streaming=True):
         with self._cond:
@@ -139,6 +227,8 @@ class Camera:
         camera on each connect (it forgets them when it restarts)."""
         settings = {'vflip': 1, 'hmirror': 1} if self.rotate180 else {}
         settings.update(self.controls)
+        if self._framesize != self.stream_framesize:  # reconnected during a photo: the board restarted
+            settings['framesize'] = self._framesize
         if not self.control_url:
             return
         for var, val in settings.items():

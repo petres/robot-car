@@ -9,7 +9,14 @@
         "control_port": 80,
         "rotate180": true
     },
-    "servo": false,
+    "servo": true,
+    "line_sensor": false,
+    "uno": {
+        "gyro_gain": 5.8,
+        "push_deg": 10,
+        "push_ms": 400,
+        "impact_g": 0
+    },
     "deadman_ms": 1000,
     "log_dir": "/logs",
     "log_level": "INFO"

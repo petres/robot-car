@@ -40,6 +40,7 @@ stream_config = config.get('stream', {})
 robot = Robot(
     config['host'], config['api']['port'],
     deadman_timeout=config.get('deadman_ms', 1000) / 1000,
+    uno=config.get('uno'),
 )
 camera = Camera(
     f"http://{config['host']}:{stream_config.get('port', 81)}/{stream_config.get('path', 'stream')}",

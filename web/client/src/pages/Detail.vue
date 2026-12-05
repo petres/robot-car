@@ -10,10 +10,20 @@
             <div v-if="status" class="mt-1 text-gray-500">
                 driving: {{ status.moving ? 'yes' : 'no' }} · dead-man stops: {{ status.deadman_stops }}
             </div>
+            <div v-if="settings" class="mt-1 text-gray-500">
+                car settings:
+                <span :class="settings.state === 'failed' ? 'text-red-500 font-bold' : ''">{{ settings.state }}</span>
+                <span v-if="settings.errors && settings.errors.length"> ({{ settings.errors.join('; ') }})</span>
+                <span v-if="settings.uno"> · gyro gain {{ settings.uno.gyro_gain }}, direction {{ settings.uno.gyro_sign }}{{
+                    settings.uno.gyro_learning ? ' (learning)' : '' }} · straight Kp {{ settings.uno.straight_kp }} Ki {{
+                    settings.uno.straight_ki }}</span>
+                <span v-if="status.uno_restarts"> · UNO restarts: {{ status.uno_restarts }}</span>
+            </div>
             <div v-if="board" class="mt-1 text-gray-500">
                 camera board: up {{ uptime }} · last reset:
                 <span :class="board.reset_reason === 'brownout' ? 'text-red-500 font-bold' : ''">{{ board.reset_reason }}</span>
                 · Wi-Fi {{ board.rssi }} dBm · TX {{ board.tx_power_dbm }} dBm
+                <span v-if="board.camera_ok === false" class="text-red-500 font-bold"> · camera sensor not found</span>
             </div>
         </div>
         <div class="text-right">
@@ -41,7 +51,7 @@
                 <button @click="drive.servo('right')" class="text-base">→</button>
             </div>
         </div>
-        <div class="group">
+        <div v-if="store.getters.lineSensor" class="group">
             <div class="group-title">Line sensor underneath:</div>
             <button @click="readLine" class="mr-2">Read</button>
             <span class="text-xs">{{ line }}</span>
@@ -87,6 +97,11 @@ const speed = computed({
 
 const status = computed(() => store.state.status)
 const received = computed(() => (status.value ? [...status.value.received].reverse() : []))
+// per-car UNO settings from the config, sent by the server after connecting and after a UNO restart
+const settings = computed(() => {
+    const s = status.value && status.value.uno_settings
+    return s && s.state !== 'none' ? s : null
+})
 
 // camera board status (polled in App.vue): a "brownout" reset means the battery voltage dropped too far
 const board = computed(() => store.state.board)

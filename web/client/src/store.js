@@ -38,6 +38,10 @@ const store = createStore({
         servo(state) {
             return Boolean(state.config && state.config.servo)
         },
+        // the car's line sensor is connected (config "line_sensor", default true)
+        lineSensor(state) {
+            return !(state.config && state.config.line_sensor === false)
+        },
     },
     mutations: {
         setConfig(state, config) {

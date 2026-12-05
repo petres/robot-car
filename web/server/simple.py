@@ -1,6 +1,6 @@
 """Simple API for scripts and LLM agents: plain GET requests, documented in ../API.md (served at /).
 
-/photo   sharp camera picture (JPEG) taken after the car has come to rest
+/photo   sharp camera picture (JPEG) taken after the car has come to rest; res=low|medium|high
 /move    drive in one direction for a given time, then stop (soft start, blocks until done)
 /turn    turn on the spot by an angle, measured by the car's gyro (blocks until done)
 /scan    look around: n photos, turning 360/n degrees between them
@@ -46,11 +46,14 @@ CLIENT = 'simple-api'
 DEFAULT_TURN_DEG, MAX_TURN_DEG = 90, 360
 DEFAULT_TURN_SPEED = 150  # x SPIN_FACTOR = 90 on the motors
 TURN_COMMAND = 120        # UNO firmware: D1 3 left / 4 right, D2 degrees, D3 speed; answers {H_<degrees turned>}
-BLOCKED = '{blocked}'     # UNO firmware: stopped by itself after a jolt (bumped into something)
+BLOCKED = '{blocked}'     # UNO firmware: stopped by itself (pushing against something, or a jolt if switched on)
+STOPPED_TURN_S = 0.5      # a turn ended by /stop answers with the angle so far: wait this long for it
 SETTLE_S = 0.7            # after a stop the car rocks and the picture is blurred this long
 RECONNECT_S = 10          # a brownout restarts the camera board (car link + camera); it is back after a few s
 MAX_SHOTS = 40            # photos kept for /shots
 DEFAULT_SCAN, MIN_SCAN, MAX_SCAN = 8, 2, 12
+# photo resolutions (res=...) -> camera frame size (camera.FRAMESIZES); None: the stream's own (800x600)
+RESOLUTIONS = {'low': 10, 'medium': None, 'high': 15}  # 640x480, 800x600, 1600x1200
 
 
 class Failed(Exception):
@@ -69,6 +72,14 @@ def int_arg(name, default, low, high):
     except ValueError:
         raise Failed(f'{name} must be a number, got {raw!r}')
     return max(low, min(high, value))
+
+
+def resolution():
+    """Camera frame size for the request's res= (default medium: the stream's own, no switching)."""
+    res = request.args.get('res', 'medium').strip().lower() or 'medium'
+    if res not in RESOLUTIONS:
+        raise Failed(f'res must be one of {", ".join(RESOLUTIONS)}, got {res!r}')
+    return RESOLUTIONS[res]
 
 
 def flag(name):
@@ -127,18 +138,20 @@ def register(app, robot, camera, servo=False):
         return Failed(f'car connection lost: {e}. The camera board probably restarted (weak battery or a current '
                       'peak); the car has stopped. Try again.', 503)
 
-    def settled_frame():
-        """A frame taken after the car has come to rest and after this call: sharp, and not from before a move."""
+    def settled_frame(framesize=None):
+        """A frame taken after the car has come to rest and after this call: sharp, and not from before a move.
+        framesize: another camera frame size for this photo (RESOLUTIONS), None: the stream's own."""
         for attempt in range(2):
             ensure_camera()
             wait = robot.stopped_at + SETTLE_S - time.monotonic()
             if wait > 0:
                 time.sleep(wait)
-            # skip the frame being transferred right now and take the next
-            _, frame_id = camera.wait_frame(None, 0)
-            for _ in range(2):
-                frame, frame_id = camera.wait_frame(frame_id, 3)
-            if camera.is_streaming():
+            try:
+                with camera.framesize(framesize or camera.stream_framesize):
+                    frame = camera.next_frame()
+            except ConnectionError as e:
+                raise Failed(f'camera did not switch the resolution: {e}', 503)
+            if frame is not None and camera.is_streaming():
                 return frame
             logger.info('simple api: camera stopped sending pictures, reconnecting')
         raise Failed('camera stopped sending pictures', 503)
@@ -176,10 +189,10 @@ def register(app, robot, camera, servo=False):
         except Exception:
             return None
 
-    def after_move(result, photo):
+    def after_move(result, photo, framesize=None):
         """Heading (and a sharp photo) once the car stands still."""
         if photo:
-            result['photo'] = store(settled_frame())
+            result['photo'] = store(settled_frame(framesize))
         result['heading_deg'] = heading()
         return result
 
@@ -194,7 +207,7 @@ def register(app, robot, camera, servo=False):
 
     @app.route('/photo')
     def photo():
-        response = send_file(io.BytesIO(settled_frame()), mimetype='image/jpeg', download_name='photo.jpg')
+        response = send_file(io.BytesIO(settled_frame(resolution())), mimetype='image/jpeg', download_name='photo.jpg')
         response.headers['Cache-Control'] = 'no-store'
         return response
 
@@ -239,6 +252,7 @@ def register(app, robot, camera, servo=False):
             raise Failed(f'dir must be one of {", ".join(DIRECTIONS)}, got {direction!r}')
         ms = int_arg('ms', DEFAULT_MS, MIN_MS, MAX_MS)
         speed = int_arg('speed', DEFAULT_SPEED, 0, MAX_SPEED)
+        framesize = resolution()
         target = round(speed * SPIN_FACTOR) if direction in SPINS else speed
         if not move_lock.acquire(blocking=False):
             raise Failed('another move is running; /stop ends it', 409)
@@ -252,7 +266,7 @@ def register(app, robot, camera, servo=False):
                       'speed': target, 'interrupted': interrupted, 'blocked': blocked}
             if blocked:
                 logger.info('simple api: move blocked')
-            return jsonify(after_move(result, flag('photo')))
+            return jsonify(after_move(result, flag('photo'), framesize))
         finally:
             move_lock.release()
 
@@ -276,13 +290,18 @@ def register(app, robot, camera, servo=False):
             raise lost(e)
         finally:
             stop_driving()
+        if answer is None and interrupt.is_set():  # the stop ended the turn: the car answers with the angle so far
+            until = time.monotonic() + STOPPED_TURN_S
+            while answer is None and time.monotonic() < until:
+                time.sleep(0.05)
+                answer = reply_to(tag, since)
         blocked = blocked_since(since) or answer == 'blocked'
         if answer == 'nogyro':
             raise Failed('the car has no working gyro, use /move', 503)
         if answer == 'blocked':
             return 0, interrupt.is_set(), True
         if answer is None and not interrupt.is_set():
-            raise Failed('the car did not report the turn (older UNO firmware?)', 504)
+            raise Failed('the car did not report the turn (connection trouble or older UNO firmware)', 504)
         try:
             return (int(answer) if answer is not None else None), interrupt.is_set(), blocked
         except ValueError:
@@ -295,6 +314,7 @@ def register(app, robot, camera, servo=False):
             raise Failed(f'dir must be left or right, got {direction!r}')
         deg = int_arg('deg', DEFAULT_TURN_DEG, 1, MAX_TURN_DEG)
         speed = int_arg('speed', DEFAULT_TURN_SPEED, 0, MAX_SPEED)
+        framesize = resolution()
         motor = max(1, round(speed * SPIN_FACTOR))
         if not move_lock.acquire(blocking=False):
             raise Failed('another move is running; /stop ends it', 409)
@@ -305,7 +325,7 @@ def register(app, robot, camera, servo=False):
             turned, interrupted, blocked = turn_by(direction, deg, motor)
             result = {'valid': True, 'dir': direction, 'deg': deg, 'turned': turned, 'speed': motor,
                       'ms': round((time.monotonic() - start) * 1000), 'interrupted': interrupted, 'blocked': blocked}
-            return jsonify(after_move(result, flag('photo')))
+            return jsonify(after_move(result, flag('photo'), framesize))
         finally:
             move_lock.release()
 
@@ -313,6 +333,7 @@ def register(app, robot, camera, servo=False):
     def scan():
         n = int_arg('n', DEFAULT_SCAN, MIN_SCAN, MAX_SCAN)
         speed = int_arg('speed', DEFAULT_TURN_SPEED, 0, MAX_SPEED)
+        framesize = resolution()
         motor = max(1, round(speed * SPIN_FACTOR))
         if not move_lock.acquire(blocking=False):
             raise Failed('another move is running; /stop ends it', 409)
@@ -323,16 +344,24 @@ def register(app, robot, camera, servo=False):
             logger.info('simple api: scan %d photos', n)
             start = time.monotonic()
             total, blocked = 0, False
-            for i in range(n):
-                photos.append({'turned_deg': total, 'heading_deg': None, 'url': store(settled_frame())})
-                photos[-1]['heading_deg'] = heading()
-                if i == n - 1 or interrupt.is_set():
-                    break
-                # aim at the next multiple of 360/n, so small errors do not add up
-                turned, interrupted, blocked = turn_by('right', max(1, round((i + 1) * 360 / n) - total), motor)
-                total += turned or 0
-                if interrupted or blocked:
-                    break
+            try:
+                hold = camera.framesize(framesize or camera.stream_framesize)  # one switch for the whole scan
+                hold.__enter__()
+            except ConnectionError as e:
+                raise Failed(f'camera did not switch the resolution: {e}', 503)
+            try:
+                for i in range(n):
+                    photos.append({'turned_deg': total, 'heading_deg': None, 'url': store(settled_frame(framesize))})
+                    photos[-1]['heading_deg'] = heading()
+                    if i == n - 1 or interrupt.is_set():
+                        break
+                    # aim at the next multiple of 360/n, so small errors do not add up
+                    turned, interrupted, blocked = turn_by('right', max(1, round((i + 1) * 360 / n) - total), motor)
+                    total += turned or 0
+                    if interrupted or blocked:
+                        break
+            finally:
+                hold.__exit__(None, None, None)
             return jsonify({'valid': True, 'n': n, 'photos': photos, 'interrupted': interrupt.is_set(),
                             'blocked': blocked, 'ms': round((time.monotonic() - start) * 1000)})
         except Failed as e:

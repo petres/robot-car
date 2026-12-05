@@ -30,7 +30,9 @@ def write_config(port=CAR):
     cfg = {'host': '127.0.0.1', 'api': {'port': port},
            'stream': {'port': CAM, 'path': 'stream', 'control_port': CTRL, 'rotate180': True,
                       'controls': {'gainceiling': 4}},
-           'servo': True, 'deadman_ms': 1000, 'log_dir': HERE, 'log_level': 'INFO'}
+           'servo': True, 'deadman_ms': 1000, 'log_dir': HERE, 'log_level': 'INFO',
+           'uno': {'gyro_gain': 5.8, 'gyro_sign': -1, 'straight_kp': 2, 'straight_ki': 1, 'push_deg': 12,
+                   'push_ms': 500}}
     with open(os.path.join(HERE, 'config.json'), 'w') as f:
         json.dump(cfg, f)
 
@@ -80,7 +82,29 @@ for _ in range(50):
     except requests.ConnectionError:
         time.sleep(0.2)
 
+sys.path.insert(0, os.path.join(WEB, 'server'))
+import robot as robot_module  # noqa: E402
+
+
+def settings_cmds(log):
+    return [json.loads(l.split(' cmd ')[1]) for l in log.split('\n') if ' cmd ' in l and '"H":"cfg' in l]
+
+
 try:
+    # the config's "uno" section -> UNO commands
+    c = robot_module.uno_settings({'gyro_rest': 160, 'gyro_gain': 5.8, 'impact_g': 2.5, 'push_deg': 0})
+    check('uno settings: commands, N:125 last', c == [('gyro_gain', {'N': 126, 'D1': 580}), ('push', {'N': 128, 'D1': 0, 'D2': 400}),
+                                                      ('impact', {'N': 121, 'D1': 25}), ('gyro_rest', {'N': 125, 'D1': 160})], c)
+    try:
+        robot_module.uno_settings({'gyro_gian': 5.8})
+        check('uno settings: a typo is an error', False)
+    except ValueError as e:
+        check('uno settings: a typo is an error', 'gyro_gian' in str(e), e)
+    p = robot_module.parse_settings('580,1,0,25,5,10,400,0,160,1,40')
+    check('N:131 answer parsed', p == {'gyro_gain': 5.8, 'gyro_sign': 1, 'gyro_learning': False, 'straight_kp': 2.5,
+                                        'straight_ki': 0.5, 'push_deg': 10, 'push_ms': 400, 'impact_g': 0, 'gyro_rest': 160,
+                                        'gyro_range': 1, 'turn_coast_ms': 40} and robot_module.parse_settings('1,2') is None, p)
+
     # sending before connecting must fail and must not be replayed later
     r = move(1, client='early')
     check('send while disconnected is refused', r['valid'] is False, r.get('error'))
@@ -102,6 +126,19 @@ try:
     check('heading in /status, not listed as received', st.get('heading_deg') == 0
           and not any(r['message'].startswith('{Y_') for r in st['received']), st.get('heading_deg'))
     check('no early command replayed', '"D2":100' not in fake_log())
+    sent = [{k: v for k, v in x.items() if k != 'H'} for x in settings_cmds(fake_log())]
+    check('uno settings sent after connecting, then read back', sent == [
+        {'N': 126, 'D1': 580}, {'N': 129, 'D1': -1}, {'N': 130, 'D1': 20, 'D2': 10}, {'N': 128, 'D1': 12, 'D2': 500},
+        {'N': 131}], sent)
+    us = st.get('uno_settings', {})
+    check('uno settings state in /status, not listed as received', us.get('state') == 'ok' and us.get('errors') == []
+          and us.get('uno', {}).get('gyro_gain') == 5.8 and us['uno'].get('gyro_sign') == -1
+          and not any(r['message'].startswith('{cfg') for r in st['received']), us)
+    post('/send', message='{"N":999}', client='T', seq=1)  # the fake UNO restarts
+    time.sleep(2)
+    st = status()
+    check('{ready}: the settings are sent again', len(settings_cmds(fake_log())) == 10 and st['uno_restarts'] == 1
+          and st['uno_settings']['state'] == 'ok', st)
 
     # ordering: seq 3 (stop) arrives before seq 2 (move) -> seq 2 dropped
     move(1, h='m1')
@@ -160,10 +197,11 @@ try:
     check('send after disconnect refused', r['valid'] is False)
 
     # reconnect: nothing replayed, fresh sequence numbers accepted
-    n_before = fake_log().count('cmd ')
+    n_before = fake_log().count('cmd ') - len(settings_cmds(fake_log()))
     post('/connect')
     time.sleep(1.5)
-    check('no replay on reconnect', fake_log().count('cmd ') == n_before)
+    check('no replay on reconnect (only the settings again)', fake_log().count('cmd ') - len(settings_cmds(fake_log()))
+          == n_before and len(settings_cmds(fake_log())) == 15)
     r = move(1, client='A', d1=9, speed=0)
     check('sequence numbers reset on reconnect', r.get('dropped') is False, r)
 
@@ -176,6 +214,21 @@ try:
     check('docs at /', r.ok and 'markdown' in r.headers['content-type'] and '/move?dir=' in r.text, r.headers['content-type'])
     r = requests.get(API + '/photo', timeout=10)
     check('/photo: a JPEG', r.ok and r.headers['content-type'] == 'image/jpeg' and r.content[:2] == b'\xff\xd8', r.status_code)
+    import camera as camera_module
+    n_ctrl = fake_log().count('var=framesize')
+    t = time.monotonic()
+    r = requests.get(API + '/photo', params={'res': 'high'}, timeout=15)
+    dt = time.monotonic() - t
+    ctrl = [l.split('var=framesize&val=')[1] for l in fake_log().split('\n') if 'var=framesize' in l][n_ctrl:]
+    check('/photo?res=high: 1600x1200, camera switched there and back', r.ok
+          and camera_module.jpeg_size(r.content) == (1600, 1200) and ctrl == ['15', '11'] and dt < 3,
+          f'{dt:.2f}s {camera_module.jpeg_size(r.content)} {ctrl}')
+    r = requests.get(API + '/photo', params={'res': 'low'}, timeout=15)
+    check('/photo?res=low: 640x480', r.ok and camera_module.jpeg_size(r.content) == (640, 480), camera_module.jpeg_size(r.content))
+    r = requests.get(API + '/photo', timeout=15)
+    check('/photo after that: back at the stream size', r.ok and camera_module.jpeg_size(r.content) in ((800, 600), None))
+    r = requests.get(API + '/photo', params={'res': 'huge'}, timeout=5)
+    check('/photo?res=huge refused', r.status_code == 400 and 'low, medium, high' in r.json()['error'], r.text)
     n = fake_log().count(' cmd ')
     t = time.monotonic()
     r = requests.get(API + '/move', params={'dir': 'forward', 'ms': 600, 'speed': 60}, timeout=10).json()
@@ -234,8 +287,9 @@ try:
     requests.get(API + '/stop', timeout=5)
     th.join()
     dt = time.monotonic() - t
-    check('/turn: not cut by the dead-man switch, blocks other moves, /stop ends it', status()['deadman_stops'] == stops
-          and busy == 409 and res['r']['interrupted'] and res['r']['turned'] is None and dt < 2, f'{dt:.2f}s {res}')
+    check('/turn: not cut by the dead-man switch, blocks other moves, /stop ends it with the angle so far', status()['deadman_stops'] == stops
+          and busy == 409 and res['r']['interrupted'] and 100 < (res['r']['turned'] or 0) < 359 and dt < 2.5,
+          f'{dt:.2f}s {res}')
     # bumping into something: the car stops by itself and says {blocked}
     t = time.monotonic()
     r = requests.get(API + '/move', params={'dir': 'forward', 'ms': 2000, 'speed': 77}, timeout=10).json()
@@ -258,12 +312,18 @@ try:
           and r['ms'] < 300, r)
     check('/shots: unknown photo is a 404', requests.get(API + '/shots/99999.jpg', timeout=5).status_code == 404)
     # look around
+    n_ctrl = fake_log().count('var=framesize')
+    r = requests.get(API + '/scan', params={'n': 2, 'res': 'high'}, timeout=30).json()
+    sizes = [camera_module.jpeg_size(requests.get(API + x['url'], timeout=5).content) for x in r.get('photos', [])]
+    check('/scan?res=high: all photos 1600x1200, one switch for the whole scan', sizes == [(1600, 1200)] * 2
+          and fake_log().count('var=framesize') - n_ctrl == 2, sizes)
     t = time.monotonic()
     r = requests.get(API + '/scan', params={'n': 4}, timeout=30).json()
     dt = time.monotonic() - t
     ok_photos = all(requests.get(API + x['url'], timeout=5).content[:2] == b'\xff\xd8' for x in r.get('photos', []))
     check('/scan?n=4: 4 photos, 3 turns aimed at 90/180/270 degrees', [x['turned_deg'] for x in r.get('photos', [])]
-          == [0, 89, 179, 269] and [x['heading_deg'] for x in r['photos']] == [89, 178, 268, 358] and ok_photos,
+          == [0, 89, 179, 269] and [(x['heading_deg'] - r['photos'][0]['heading_deg']) % 360 for x in r['photos']]
+          == [0, 89, 179, 269] and ok_photos,
           f'{dt:.1f}s {r}')
     # a brownout: the camera board restarts, car link and camera come back after a few seconds
     fake.kill()
