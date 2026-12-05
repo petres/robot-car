@@ -28,6 +28,12 @@ avrdude -C <avrdude.conf> -p atmega328p -c arduino -b 115200 -P /dev/ttyUSB0 -U 
 main/bin/flash-wifi.sh 192.168.123.52      # builds, then asks you to press the reset button
 ```
 
+Disconnect the web server from the car first (`POST /api/disconnect`, on pepi
+`curl -X POST 127.0.0.1:8781/api/disconnect` for rc1, 8782 for rc2): its camera stream loads the
+ESP32's Wi-Fi, and a stall of about 1 s makes the bootloader give up (on 2026-12-05 five tries on car 1
+broke off while the stream ran, the first one without it went through). Keep the wheels off the ground:
+a write that breaks off leaves a half-written program.
+
 The script asks the ESP32 (`POST /uno-flash` with the OTA token, `camera/uno_flash.h`) to stop relaying
 and switch the serial line to the bootloader's speed (115200 asked; a 16 MHz UNO really sends 117647,
 which the ESP32 matches exactly; at 115200 reading the flash back broke off now and then). After a reset the UNO's bootloader (Optiboot)
@@ -48,13 +54,20 @@ First used on car 2 on 2026-12-03 (about 15 s for backup, write and verify).
 - **Soft start:** each side speeds up by at most 1 PWM step per 4 ms (0 to 250 in 1 s); slowing down and
   stopping are immediate. A side that reverses stops, waits 150 ms, then starts softly. (Current peaks at
   full speed made the battery voltage drop and reset the ESP32.)
-- **Straight driving:** forward/backward hold the heading from the start of the move with the gyro
-  (2 PWM steps per degree). Without a gyro the car drives without correction.
+- **Straight driving:** forward/backward hold the heading from the start of the move with the gyro:
+  2 PWM steps per degree off course, plus optionally (`N:130`, off by default) an integral part per
+  degree-second, which takes out a steady pull to one side (P alone leaves the car a few degrees
+  off course; the integral part is limited to 60 PWM steps). Without a gyro the car drives without correction.
+- **Per-car settings:** the web server sends the car's settings from its config (`uno` in
+  `web/deploy/rc*.json`, see `web/README.md`) after connecting and whenever the UNO says `{ready}`
+  (it restarted), so they need not live only in EEPROM. `N:131` reads them back.
 - **Gyro direction:** the correction needs to know which way the gyro counts (ELEGOO's code assumes
   one way; a module mounted the other way round makes the car steer away from its course). Every spin
   on the spot (`N:102` left/right, `N:3`, `N:120`, at least speed 50 and 30 °/s) shows it; when 0.3 s of
   spinning disagree with the stored direction, the car switches and keeps it in EEPROM (byte 0 = 0xA5,
-  byte 1 = +1 or -1).
+  byte 1 = +1 or -1). `N:129 D1 1` / `-1` sets it instead and stops the learning (byte 0 = 0xA4);
+  `N:129 D1 0` learns again. Until it is known, a wrong direction makes the car steer away from its
+  course and the push check stop it.
 - **Heading:** each heartbeat is also answered with `{Y_<0..359>}`, degrees clockwise since the start.
 - **Bumps** (`{blocked}` plus the reason `{B_push}` or `{B_impact}`; a turn brakes and still answers with
   its angle; for 0.5 s after that, driving commands are ignored and answered `{H_blocked}`, so commands
@@ -79,8 +92,13 @@ First used on car 2 on 2026-12-03 (about 15 s for backup, write and verify).
   `N:126 D1 580` (gain × 5.80, in EEPROM) fixed it: 90/180/360° turns correct by eye (2026-12-04).
 - **Turning by an angle (`N:120`):** spins (with soft start) until the gyro has seen the angle minus
   what the car will coast after braking, short-brakes, waits 0.3 s and reports the measured angle.
-  The coasting time is learned from each turn (starts at 0.05 s). Gives up when the car stops rotating
-  (stuck) or after 2 s + 40 ms per degree. The gyro runs at ±500 °/s (fast spins exceed 250).
+  The coasting time is learned from each turn (starts at 0.05 s) and kept in EEPROM (byte 8 = 0xA8,
+  byte 9 in 2 ms units; written when it moved by 6 ms or more). Gives up when the car stops rotating
+  (stuck) or after 2 s + 40 ms per degree. A turn always answers: when something else ends it (stop,
+  another drive or turn command, the button, the link watchdog) with the angle so far.
+  The gyro runs at ±500 °/s (fast spins exceed 250).
+- **Gyro noise:** standing still, turning slower than 1 °/s on the chip's own reading (before the gain)
+  counts as noise. While driving every reading counts, so the straight hold also sees a slow veer.
 - **Link watchdog:** the ESP32 passes on its client's heartbeat once a second. After the first one,
   driving stops when no message arrives for 2 s. `N:100` (sent by the ESP32 when its client leaves)
   switches the watchdog off again, so clients without heartbeats work as before.
@@ -98,16 +116,16 @@ Messages are flat JSON objects in `{}`. `H` is an optional tag echoed in the rep
 | command | meaning | reply |
 |---|---|---|
 | `{Heartbeat}` | from the ESP32, once a second while a client is connected | `{V_7.62}` battery voltage, then `{Y_<0..359>}` heading (with gyro) |
-| `N:102 D1 D2` | joystick: D1 1 forward, 2 backward, 3 left, 4 right (on the spot), 5 forward-left, 6 backward-left, 7 forward-right, 8 backward-right, 9 stop; D2 speed 0..255 | none |
+| `N:102 D1 D2` | joystick: D1 1 forward, 2 backward, 3 left, 4 right (on the spot), 5 forward-left, 6 backward-left, 7 forward-right, 8 backward-right, 9 stop; D2 speed 0..255 (0: stop) | none |
 | `N:100` | stop everything (standby) | `{ok}` |
 | `N:110` | the same | `{H_ok}` |
-| `N:3 D1 D2` | D1 1 left, 2 right, 3 forward, 4 backward; D2 speed | `{H_ok}` |
-| `N:2 D1 D2 T` | the same for T ms, then stop (T 0: no limit) | `{H_ok}` when done |
+| `N:3 D1 D2` | D1 1 left, 2 right, 3 forward, 4 backward; D2 speed | `{H_ok}`; `{H_bad}` for a bad D1 |
+| `N:2 D1 D2 T` | the same for T ms, then stop (T 0: no limit) | `{H_ok}` when done (T 0: at once); `{H_bad}` for a bad D1 |
 | `N:1 D1 D2 D3` | one side: D1 0 both, 1 right, 2 left; D2 speed; D3 0 stop, 1 forward, 2 backward | `{H_ok}` |
 | `N:4 D1 D2` | D1 right side, D2 left side, forward | `{H_ok}` |
 | `N:5 D1 D2` | servo D1 1 pan, 2 tilt, 3 both to D2 degrees (pan 10..170, tilt 30..110) | `{H_ok}` |
 | `N:106 D1` | servo step: 1 down, 2 up, 3 left, 4 right, 5 centre | `{ok}` |
-| `N:120 D1 D2 D3` | turn on the spot by an angle: D1 3 left / 4 right, D2 degrees 1..360, D3 speed (0: 90) | `{H_<degrees turned>}` when done, `{H_nogyro}` without gyro |
+| `N:120 D1 D2 D3` | turn on the spot by an angle: D1 3 left / 4 right, D2 degrees 1..360, D3 speed (0: 90) | `{H_<degrees turned>}` when done or ended early, `{H_nogyro}` without gyro |
 | `N:22 D1` | line sensor D1 0 left, 1 middle, 2 right | `{H_<0..1023>}` (darker = higher) |
 | `N:23` | lifted off the ground? | `{H_true}` / `{H_false}` |
 | `N:121 D1` | impact: stop on a jolt of D1 × 0.1 g or more (0: off, the default; at most 40) | `{H_ok}` |
@@ -116,8 +134,11 @@ Messages are flat JSON objects in `{}`. `H` is an optional tag echoed in the rep
 | `N:127 D1` | recording for tuning: D1 1 on / 0 off; while the motors run, every 100 ms `{J_<left>,<right>,<vibration rms>,<peak>,<x mean>,<y mean>,<turn °/s>,<battery 0.01 V>}` (jolts in 0.01 g; skipped if the serial buffer is full) | `{H_ok}` |
 | `N:123` | gyro diagnosis, raw: chip id, DLPF, gyro and accel config, accel xyz, gyro xyz, z offset register | `{H_<11 numbers>}` |
 | `N:124 D1` | gyro range 0..3 (±250, 500 (default), 1000, 2000 °/s) until the next start | `{H_ok}` |
-| `N:125 D1` | trim the gyro to read D1 × 100 at rest (-300..300; car standing still, takes 0.6 s), kept in EEPROM | `{H_ok}` |
+| `N:125 D1` | trim the gyro to read D1 × 100 at rest (-300..300; car standing still, takes 0.6 s), kept in EEPROM (byte 2 = 0xA6, 3–4 value). Blocks the UNO meanwhile: messages sent during it are lost (64-byte receive buffer), so wait for the answer | `{H_ok}` |
 | `N:126 D1` | gyro gain D1 / 100 (50..2000) for a chip that reads too little, kept in EEPROM (byte 5 = 0xA7, 6–7 value) | `{H_ok}` |
+| `N:129 D1` | gyro direction: 1 / -1 set it (spins no longer change it), 0 learn it from spins again; kept in EEPROM | `{H_ok}` / `{H_bad}` |
+| `N:130 D1 D2` | straight hold: D1 Kp × 10 (PWM steps per degree, default 20), D2 Ki × 10 (per degree-second, default 0); 0..200 each, until the next start | `{H_ok}` / `{H_bad}` |
+| `N:131` | settings: gain × 100, direction, learning (1/0), Kp × 10, Ki × 10, push degrees, push ms, impact (0.1 g), rest target / 100, gyro range, turn coasting ms | `{H_<11 numbers>}` |
 | (from the car) | bumped into something and stopped | `{blocked}` |
 
 Gone with the rewrite: distance sensor (`N:21`, obstacle and follow modes), line tracking (`N:101`),

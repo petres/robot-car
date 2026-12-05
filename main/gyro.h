@@ -20,6 +20,9 @@ bool ok();
 void setRestTarget(int target);  // before init(): raw reading at rest to trim the chip to (default 0)
 bool retrim(int target);         // trim again now (the car must stand still, takes ~0.5 s)
 void setGain(float gain);        // readings x gain, for a chip that reads too little
+float getGain();
+int getRestTarget();
+uint8_t getRange();
 bool setRange(uint8_t range);  // 0..3: +-250, 500 (default), 1000, 2000 deg/s; until the next start
 // for finding problems: chip id, the three config registers as read back, raw accel xyz and gyro xyz
 bool raw(uint8_t *config /* 4: id, dlpf, gyro, accel */, int16_t *values /* 7: + z offset register */);

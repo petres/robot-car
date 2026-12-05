@@ -646,6 +646,139 @@ int main() {
     gyro::init();
     reset();
   }
+  {  // turns always answer, also when something else ends them
+    reset();
+    physics = true;
+    send("{\"N\":120,\"D1\":4,\"D2\":180,\"D3\":90,\"H\":\"t\"}");
+    run(800);
+    send("{\"N\":100}");
+    std::string r = replies();
+    int sofar = atoi(r.c_str() + 3);
+    check("N:120 ended by N:100: {t_<angle so far>} then {ok}", r.rfind("{t_", 0) == 0 && r.find("}{ok}") != std::string::npos
+          && sofar > 10 && sofar < 170 && mode == STANDBY, r);
+    run(1000);
+    send("{\"N\":120,\"D1\":3,\"D2\":180,\"D3\":90,\"H\":\"u\"}");
+    run(800);
+    send("{\"N\":102,\"D1\":1,\"D2\":100}");
+    r = replies();
+    check("N:120 ended by a drive command: answers, then drives", r.rfind("{u_", 0) == 0 && mode == DRIVE, r);
+    send("{\"N\":120,\"D1\":3,\"D2\":90,\"D3\":90,\"H\":\"v\"}");
+    run(500);
+    send("{\"N\":120,\"D1\":4,\"D2\":90,\"D3\":90,\"H\":\"w\"}");
+    r = replies();
+    check("N:120 during a turn: the old turn answers first", r.rfind("{v_", 0) == 0 && mode == TURN, r);
+    run(500);
+    fake::pins[PIN_KEY] = LOW;
+    run(100);
+    fake::pins[PIN_KEY] = HIGH;
+    run(100);
+    r = replies();
+    check("N:120 ended by the mode button: answers", r.rfind("{w_", 0) == 0 && mode == STANDBY, r);
+    check("learned turn coasting time kept in EEPROM", fake::eeprom[8] == 0xA8
+          && abs(fake::eeprom[9] - (int)lround(turnLead * 500)) < 3,
+          std::to_string(fake::eeprom[9]) + " / " + std::to_string(turnLead));
+    physics = false;
+    physicalRate = 0;
+    fake::gyroZ = 0;
+    reset();
+  }
+  {  // N:2 / N:3 / N:102 edge cases
+    send("{\"N\":2,\"D1\":9,\"D2\":100,\"T\":500,\"H\":\"x\"}");
+    check("N:2 with a bad direction: {x_bad}", replies() == "{x_bad}" && mode == STANDBY);
+    send("{\"N\":2,\"D1\":3,\"D2\":100,\"T\":0,\"H\":\"y\"}");
+    std::string r = replies();
+    run(3000);
+    check("N:2 with T 0: no limit, {y_ok} at once", r == "{y_ok}" && leftWheel() == 100 && replies().empty(), r);
+    send("{\"N\":102,\"D1\":1,\"D2\":0}");
+    check("N:102 with speed 0 stops (standby)", mode == STANDBY && leftWheel() == 0);
+    reset();
+  }
+  {  // gyro direction set with N:129
+    fake::eeprom[0] = 0;
+    send("{\"N\":129,\"D1\":-1,\"H\":\"g\"}");
+    std::string r = replies();
+    physics = true;
+    send("{\"N\":102,\"D1\":4,\"D2\":120}");  // a spin that shows the gyro counts the "other" way
+    run(1500);
+    send("{\"N\":102,\"D1\":9,\"D2\":0}");
+    run(500);
+    check("N:129 D1 -1: direction set and kept in EEPROM, spins do not change it", r == "{g_ok}" && clockwise == -1
+          && !learnSign && fake::eeprom[0] == 0xA4 && fake::eeprom[1] == 0xFF, r);
+    send("{\"N\":129,\"D1\":0,\"H\":\"g\"}");
+    r = replies();
+    send("{\"N\":102,\"D1\":4,\"D2\":120}");
+    run(1500);
+    send("{\"N\":102,\"D1\":9,\"D2\":0}");
+    run(500);
+    send("{\"N\":129,\"D1\":5,\"H\":\"g\"}");
+    check("N:129 D1 0: learning again (a spin sets it back to +1); D1 5: {g_bad}", r == "{g_ok}" && learnSign
+          && clockwise == 1 && fake::eeprom[0] == 0xA5 && replies() == "{g_bad}");
+    physics = false;
+    physicalRate = 0;
+    fake::gyroZ = 0;
+    reset();
+  }
+  {  // straight hold PI (N:130): a steady pull to one side
+    physics = true;
+    drift = 15;
+    auto offsetAfter = [](unsigned long ms) {
+      send("{\"N\":100}");
+      run(1500);
+      replies();
+      send("{\"N\":102,\"D1\":1,\"D2\":150}");
+      float real = 0;
+      for (unsigned long i = 0; i < ms; i++) {
+        run(1);
+        real += physicalRate / 1000;
+      }
+      send("{\"N\":102,\"D1\":9,\"D2\":0}");
+      return real;
+    };
+    float p = offsetAfter(4000);
+    send("{\"N\":130,\"D1\":20,\"D2\":20,\"H\":\"k\"}");
+    std::string r = replies();
+    float pi = offsetAfter(4000);
+    check("N:130 Ki: a car pulling right ends up on course (P alone stays a few degrees off)",
+          r == "{k_ok}" && p > 2 && fabs(pi) < 1, std::to_string(p) + " -> " + std::to_string(pi));
+    send("{\"N\":130,\"D1\":300,\"D2\":0,\"H\":\"k\"}");
+    check("N:130 out of range: {k_bad}", replies() == "{k_bad}");
+    send("{\"N\":131,\"H\":\"s\"}");
+    r = replies();
+    int v[11] = {0};
+    int got = sscanf(r.c_str(), "{s_%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d}", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6],
+                     &v[7], &v[8], &v[9], &v[10]);
+    check("N:131: settings readout", got == 11 && v[0] == 100 && v[1] == 1 && v[2] == 1 && v[3] == 20 && v[4] == 20
+          && v[5] == 10 && v[6] == 400 && v[9] == 1 && v[10] == (int)lround(turnLead * 1000), r);
+    send("{\"N\":130,\"D1\":20,\"D2\":0}");
+    drift = 0;
+    physics = false;
+    physicalRate = 0;
+    fake::gyroZ = 0;
+    reset();
+  }
+  {  // dead band: only standing still, on the chip's reading
+    run(2000);
+    send("{\"N\":102,\"D1\":1,\"D2\":150}");
+    run(1000);
+    fake::gyroZ = -33;  // 0.5 deg/s clockwise: a slow veer
+    run(4000);
+    int l = leftWheel(), r = rightWheel();
+    fake::gyroZ = 0;
+    check("driving: a slow veer under 1 deg/s is seen and corrected", r - l >= 4, std::to_string(l) + "/" + std::to_string(r));
+    reset();
+    gyro::setGain(5.8);
+    run(2000);
+    float before = gyro::yaw();
+    fake::gyroZ = -33;  // chip noise of 0.5 deg/s, x 5.8 = 2.9 deg/s after the gain
+    run(800);
+    float after = gyro::yaw();
+    fake::gyroZ = 0;
+    check("standing still: noise under 1 deg/s on the chip is ignored, also with gain 5.8", fabs(after - before) < 0.1,
+          std::to_string(after - before));
+    gyro::setGain(1);
+    run(2000);
+    reset();
+  }
   {  // without a gyro the car still drives
     fake::gyroPresent = false;
     check("no gyro found -> init() false", !gyro::init());

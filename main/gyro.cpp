@@ -14,7 +14,7 @@ static uint8_t range = 1;          // 0..3: +-250, 500, 1000, 2000 deg/s (spins 
 static float lsbPerDps = 65.5;
 static float gain = 1.0;           // some chips are far less sensitive than specified (car 2: x 5.8)
 const uint8_t PERIOD_MS = 10;
-const float DEAD_BAND_DPS = 1.0;   // slower turning counts as noise
+const float DEAD_BAND_DPS = 1.0;   // standing still: slower turning (before the gain) counts as noise
 const uint8_t ZERO_SAMPLES = 100;  // 1 s of standing still ...
 const int ZERO_SPREAD = 30;        // ... with readings this close together: new offset
 
@@ -154,9 +154,12 @@ void update(bool still) {
   float dt = (now - lastMicros) / 1e6;
   lastMicros = now;
 
-  float rate = -(z - offset) / lsbPerDps * gain;
+  // the dead band only while standing still, and on the chip's own reading (before the gain, which
+  // would blow the noise up past it): while driving it would hide a slow veer from the straight hold
+  float chipRate = -(z - offset) / lsbPerDps;
+  float rate = chipRate * gain;
   lastRate = rate;
-  if (fabs(rate) > DEAD_BAND_DPS) {
+  if (!still || fabs(chipRate) > DEAD_BAND_DPS) {
     heading += rate * dt;
   }
 
@@ -189,6 +192,9 @@ bool ok() { return found; }
 
 void setRestTarget(int target) { restTarget = target; }
 void setGain(float g) { gain = g; }
+float getGain() { return gain; }
+int getRestTarget() { return restTarget; }
+uint8_t getRange() { return range; }
 
 bool retrim(int target) {
   if (!found) {
