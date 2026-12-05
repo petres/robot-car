@@ -24,6 +24,9 @@ static void led(bool on)
 }
 
 // Serves one client until it leaves or misses more than 3 heartbeats, then stops the car.
+// Messages are {...}; a message longer than MAX_MESSAGE is dropped (garbage must not fill the RAM).
+static const size_t MAX_MESSAGE = 256;
+
 static void relay(WiFiClient &client)
 {
   Serial.println("[Client connected]");
@@ -36,18 +39,22 @@ static void relay(WiFiClient &client)
   unsigned long heartbeat_time = millis();
   while (client.connected() && !unoflash::requested())
   {
-    if (client.available())
+    bool busy = false;
+    while (client.available())  // client -> UNO
     {
+      busy = true;
       char c = client.read();
-      if (!in_message && c == '{')
+      if (c == '{')
       {
         in_message = true;
+        readBuff = "";  // a new message: drop an unfinished one
       }
-      if (in_message && c != ' ')
+      if (!in_message || c == ' ')
       {
-        readBuff += c;
+        continue;
       }
-      if (in_message && c == '}')
+      readBuff += c;
+      if (c == '}')
       {
         in_message = false;
         if (readBuff.equals("{Heartbeat}"))
@@ -58,15 +65,25 @@ static void relay(WiFiClient &client)
         Serial2.print(readBuff);
         readBuff = "";
       }
+      else if (readBuff.length() > MAX_MESSAGE)
+      {
+        in_message = false;
+        readBuff = "";
+      }
     }
-    if (Serial2.available())
+    while (Serial2.available())  // UNO -> client, a message at a time
     {
+      busy = true;
       char c = Serial2.read();
       sendBuff += c;
       if (c == '}')
       {
         client.print(sendBuff);
         sendBuff = "";
+      }
+      else if (sendBuff.length() > MAX_MESSAGE)
+      {
+        sendBuff = "";  // noise without an end (e.g. the bootloader's after a reset)
       }
     }
     if (millis() - heartbeat_time > 1000)
@@ -80,6 +97,10 @@ static void relay(WiFiClient &client)
         break;
       }
       heartbeat_time = millis();
+    }
+    if (!busy)
+    {
+      delay(1);  // instead of spinning at full speed: less current, fewer brownouts, time for the Wi-Fi task
     }
   }
   Serial2.print(STOP);
@@ -117,4 +138,5 @@ void loop()
     led(blink_on);
     blink_time = millis();
   }
+  delay(5);  // no client: nothing urgent (a new client waits in the TCP backlog)
 }

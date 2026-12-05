@@ -26,8 +26,12 @@ restarts):
 camera/bin/ota.sh 192.168.123.51
 ```
 
-`GET /status` (port 80) also reports `reset_reason` (`brownout` = supply voltage dropped,
-typically motor current peaks), `uptime_s`, `rssi` and `tx_power_dbm`. Wi-Fi TX power is
+`GET /status` (port 80) also reports `camera_ok`, `reset_reason` (`brownout` = supply voltage dropped,
+typically motor current peaks), `uptime_s`, `rssi` and `tx_power_dbm`. Without a working camera
+(loose ribbon cable) the board still joins the Wi-Fi, so driving, updates and UNO flashing keep working.
+
+The relay (port 100) serves one client at a time; a message longer than 256 bytes is dropped, and
+the loop pauses 1 ms when there is nothing to pass on (less current than spinning). Wi-Fi TX power is
 13 dBm (`WIFI_TX_POWER` in `CameraWebServer_AP.cpp`) instead of the maximum 19.5 dBm, which
 lowers the board's current peaks; the AP is close enough for that.
 

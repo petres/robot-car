@@ -1,28 +1,5 @@
 
-// WARNING!!! Make sure that you have selected Board ---> ESP32 Dev Module
-//            Partition Scheme ---> Huge APP (3MB No OTA/1MB SPIFFS)
-//            PSRAM ---> enabled
-//重要配置：
-// #define HTTPD_DEFAULT_CONFIG()             \
-//   {                                        \
-//     .task_priority = tskIDLE_PRIORITY + 5, \
-//     .stack_size = 4096,                    \
-//     .server_port = 80,                     \
-//     .ctrl_port = 32768,                    \
-//     .max_open_sockets = 7,                 \
-//     .max_uri_handlers = 8,                 \
-//     .max_resp_headers = 8,                 \
-//     .backlog_conn = 5,                     \
-//     .lru_purge_enable = false,             \
-//     .recv_wait_timeout = 5,                \
-//     .send_wait_timeout = 5,                \
-//     .global_user_ctx = NULL,               \
-//     .global_user_ctx_free_fn = NULL,       \
-//     .global_transport_ctx = NULL,          \
-//     .global_transport_ctx_free_fn = NULL,  \
-//     .open_fn = NULL,                       \
-//     .close_fn = NULL,                      \
-//   }
+// Board settings: camera/README.md (ESP32 Dev Module, PSRAM on, partition scheme no_fs for OTA).
 
 // Select camera model
 // #define CAMERA_MODEL_WROVER_KIT
@@ -44,9 +21,6 @@ static_assert(sizeof(OTA_TOKEN) > 1, "set OTA_TOKEN in camera/wifi_secrets.h");
 #endif
 #include "camera_pins.h"
 #include "esp_system.h"
-
-// #include "BLEAdvertisedDevice.h"
-// BLEAdvertisedDevice _BLEAdvertisedDevice;
 
 void startCameraServer();
 void CameraWebServer_AP::CameraWebServer_AP_Init(void)
@@ -90,30 +64,20 @@ void CameraWebServer_AP::CameraWebServer_AP_Init(void)
   pinMode(13, INPUT_PULLUP);
   pinMode(14, INPUT_PULLUP);
 #endif
-  // camera init
+  // camera init. Without a camera (loose ribbon cable, broken sensor) the board still joins the
+  // Wi-Fi: driving (relay), firmware updates and UNO flashing do not need it; /status says camera_ok false.
   esp_err_t err = esp_camera_init(&config);
   if (err != ESP_OK)
   {
-    Serial.printf("Camera init failed with error 0x%x", err);
-    return;
+    Serial.printf("Camera init failed with error 0x%x\n", err);
   }
-  sensor_t *s = esp_camera_sensor_get();
-  //drop down frame size for higher initial frame rate
-  //s->set_framesize(s, FRAMESIZE_SXGA); //字节长度采样值:60000                 #9 (画质高)  1280x1024
-  s->set_framesize(s, FRAMESIZE_SVGA); //字节长度采样值:40000                   #7 (画质中)  800x600
-  // s->set_framesize(s, FRAMESIZE_QVGA); //字节长度采样值:10000                #4 (画质低)  320x240
-
-#if defined(CAMERA_MODEL_M5STACK_WIDE)
-  s->set_vflip(s, 0);
-  s->set_hmirror(s, 1);
-#endif
-  s->set_vflip(s, 0);   //图片方向设置（上下）
-  s->set_hmirror(s, 0); //图片方向设置（左右）
-
-  // s->set_vflip(s, 1);   //图片方向设置（上下）
-  // s->set_hmirror(s, 1); //图片方向设置（左右）
-
-  Serial.println("\r\n");
+  else
+  {
+    sensor_t *s = esp_camera_sensor_get();
+    s->set_framesize(s, FRAMESIZE_SVGA);  // 800x600 (allocated for UXGA above, for /control framesize)
+    s->set_vflip(s, 0);                   // the web server flips it (config stream.rotate180)
+    s->set_hmirror(s, 0);
+  }
 
 
   WiFi.mode(WIFI_STA);
@@ -129,9 +93,6 @@ void CameraWebServer_AP::CameraWebServer_AP_Init(void)
   WiFi.setTxPower(WIFI_TX_POWER);
   Serial.printf("RSSI %d dBm, TX power %.1f dBm\n", WiFi.RSSI(), WiFi.getTxPower() / 4.0);
 
-  // WiFi.mode(WIFI_AP);
-  // WiFi.softAP(mac_default, password, 9);
-  
   startCameraServer();
 
   Serial.print("Camera Ready! Use 'http://");

@@ -25,15 +25,6 @@
 
 typedef struct
 {
-    size_t size;  //number of values used for filtering
-    size_t index; //current value index
-    size_t count; //value count
-    int sum;
-    int *values; //array to be filled with values
-} ra_filter_t;
-
-typedef struct
-{
     httpd_req_t *req;
     size_t len;
 } jpg_chunking_t;
@@ -47,42 +38,8 @@ static const char *_STREAM_PART = "Len: %u\r\n";
 static const char *_STREAM_BOUNDARY_test = "\r\n--" PART_BOUNDARY "\r\n";
 static const char *_STREAM_PART_test = "Content-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n";
 
-static ra_filter_t ra_filter;
 httpd_handle_t stream_httpd = NULL;
 httpd_handle_t camera_httpd = NULL;
-
-
-static ra_filter_t *ra_filter_init(ra_filter_t *filter, size_t sample_size)
-{
-    memset(filter, 0, sizeof(ra_filter_t));
-    filter->values = (int *)malloc(sample_size * sizeof(int));
-    if (!filter->values)
-    {
-        return NULL;
-    }
-    memset(filter->values, 0, sample_size * sizeof(int));
-
-    filter->size = sample_size;
-    return filter;
-}
-
-static int ra_filter_run(ra_filter_t *filter, int value)
-{
-    if (!filter->values)
-    {
-        return value;
-    }
-    filter->sum -= filter->values[filter->index];
-    filter->values[filter->index] = value;
-    filter->sum += filter->values[filter->index];
-    filter->index++;
-    filter->index = filter->index % filter->size;
-    if (filter->count < filter->size)
-    {
-        filter->count++;
-    }
-    return filter->sum / filter->count;
-}
 
 
 static size_t jpg_encode_stream(void *arg, size_t index, const void *data, size_t len)
@@ -257,9 +214,12 @@ static esp_err_t cmd_handler(httpd_req_t *req)
     }
 
     int val = atoi(value);
-    Serial.println(val);
-    Serial.println(variable);
     sensor_t *s = esp_camera_sensor_get();
+    if (!s)
+    {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        return httpd_resp_sendstr(req, "no camera\n");
+    }
     int res = 0;
 
     if (!strcmp(variable, "framesize"))
@@ -356,35 +316,38 @@ static esp_err_t status_handler(httpd_req_t *req)
     sensor_t *s = esp_camera_sensor_get();
     char *p = json_response;
     *p++ = '{';
-
-    p += sprintf(p, "\"framesize\":%u,", s->status.framesize);
-    p += sprintf(p, "\"quality\":%u,", s->status.quality);
-    p += sprintf(p, "\"brightness\":%d,", s->status.brightness);
-    p += sprintf(p, "\"contrast\":%d,", s->status.contrast);
-    p += sprintf(p, "\"saturation\":%d,", s->status.saturation);
-    p += sprintf(p, "\"sharpness\":%d,", s->status.sharpness);
-    p += sprintf(p, "\"special_effect\":%u,", s->status.special_effect);
-    p += sprintf(p, "\"wb_mode\":%u,", s->status.wb_mode);
-    p += sprintf(p, "\"awb\":%u,", s->status.awb);
-    p += sprintf(p, "\"awb_gain\":%u,", s->status.awb_gain);
-    p += sprintf(p, "\"aec\":%u,", s->status.aec);
-    p += sprintf(p, "\"aec2\":%u,", s->status.aec2);
-    p += sprintf(p, "\"ae_level\":%d,", s->status.ae_level);
-    p += sprintf(p, "\"aec_value\":%u,", s->status.aec_value);
-    p += sprintf(p, "\"agc\":%u,", s->status.agc);
-    p += sprintf(p, "\"agc_gain\":%u,", s->status.agc_gain);
-    p += sprintf(p, "\"gainceiling\":%u,", s->status.gainceiling);
-    p += sprintf(p, "\"bpc\":%u,", s->status.bpc);
-    p += sprintf(p, "\"wpc\":%u,", s->status.wpc);
-    p += sprintf(p, "\"raw_gma\":%u,", s->status.raw_gma);
-    p += sprintf(p, "\"lenc\":%u,", s->status.lenc);
-    p += sprintf(p, "\"vflip\":%u,", s->status.vflip);
-    p += sprintf(p, "\"hmirror\":%u,", s->status.hmirror);
-    p += sprintf(p, "\"dcw\":%u,", s->status.dcw);
-    p += sprintf(p, "\"colorbar\":%u,", s->status.colorbar);
-    p += sprintf(p, "\"face_detect\":0,");
-    p += sprintf(p, "\"face_enroll\":0,");
-    p += sprintf(p, "\"face_recognize\":0,");
+    p += sprintf(p, "\"camera_ok\":%s,", s ? "true" : "false");
+    if (s)
+    {
+        p += sprintf(p, "\"framesize\":%u,", s->status.framesize);
+        p += sprintf(p, "\"quality\":%u,", s->status.quality);
+        p += sprintf(p, "\"brightness\":%d,", s->status.brightness);
+        p += sprintf(p, "\"contrast\":%d,", s->status.contrast);
+        p += sprintf(p, "\"saturation\":%d,", s->status.saturation);
+        p += sprintf(p, "\"sharpness\":%d,", s->status.sharpness);
+        p += sprintf(p, "\"special_effect\":%u,", s->status.special_effect);
+        p += sprintf(p, "\"wb_mode\":%u,", s->status.wb_mode);
+        p += sprintf(p, "\"awb\":%u,", s->status.awb);
+        p += sprintf(p, "\"awb_gain\":%u,", s->status.awb_gain);
+        p += sprintf(p, "\"aec\":%u,", s->status.aec);
+        p += sprintf(p, "\"aec2\":%u,", s->status.aec2);
+        p += sprintf(p, "\"ae_level\":%d,", s->status.ae_level);
+        p += sprintf(p, "\"aec_value\":%u,", s->status.aec_value);
+        p += sprintf(p, "\"agc\":%u,", s->status.agc);
+        p += sprintf(p, "\"agc_gain\":%u,", s->status.agc_gain);
+        p += sprintf(p, "\"gainceiling\":%u,", s->status.gainceiling);
+        p += sprintf(p, "\"bpc\":%u,", s->status.bpc);
+        p += sprintf(p, "\"wpc\":%u,", s->status.wpc);
+        p += sprintf(p, "\"raw_gma\":%u,", s->status.raw_gma);
+        p += sprintf(p, "\"lenc\":%u,", s->status.lenc);
+        p += sprintf(p, "\"vflip\":%u,", s->status.vflip);
+        p += sprintf(p, "\"hmirror\":%u,", s->status.hmirror);
+        p += sprintf(p, "\"dcw\":%u,", s->status.dcw);
+        p += sprintf(p, "\"colorbar\":%u,", s->status.colorbar);
+        p += sprintf(p, "\"face_detect\":0,");
+        p += sprintf(p, "\"face_enroll\":0,");
+        p += sprintf(p, "\"face_recognize\":0,");
+    }
     p += sprintf(p, "\"reset_reason\":\"%s\",", reset_reason_name(esp_reset_reason()));
     p += sprintf(p, "\"uptime_s\":%lu,", (unsigned long)(esp_timer_get_time() / 1000000));
     p += sprintf(p, "\"rssi\":%d,", WiFi.RSSI());
@@ -401,7 +364,7 @@ static esp_err_t index_handler(httpd_req_t *req)
     httpd_resp_set_type(req, "text/html");
     httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
     sensor_t *s = esp_camera_sensor_get();
-    if (s->id.PID == OV3660_PID)
+    if (s && s->id.PID == OV3660_PID)
     {
         return httpd_resp_send(req, (const char *)index_ov3660_html_gz, index_ov3660_html_gz_len);
     }
@@ -547,7 +510,6 @@ void startCameraServer()
         .handler = uno_flash_handler,
         .user_ctx = NULL};
 
-    ra_filter_init(&ra_filter, 20);
     Serial.printf("Starting web server on port: '%d'\n", config.server_port);
     if (httpd_start(&camera_httpd, &config) == ESP_OK)
     {
