@@ -112,6 +112,10 @@ static float batteryNow = 0;   // latest reading
 static bool lowBattery = false;
 
 static CRGB led[1];
+enum LedMode : uint8_t { LED_OFF, LED_STATUS, LED_COLOUR };
+static LedMode ledMode = LED_OFF;  // N:132; off after each start
+static uint32_t ledColour = 0;     // LED_COLOUR: 0xRRGGBB
+static uint8_t ledBrightness = 10; // N:133, 1..255, for every mode and the low battery flash
 static Servo pan, tilt;
 static uint8_t panStep = 9, tiltStep = 9;  // angle / 10, 9 = straight ahead
 static unsigned long servoUntil = 0;
@@ -707,11 +711,30 @@ static void handle(const char *msg) {
       courseIntegral = 0;
       reply(h, F("ok"));
       break;
+    case 132:  // LED: D1 0 off (the default after a start), 1 status colours, 2 fixed colour D2 = 0xRRGGBB
+      if (d1 < 0 || d1 > 2 || (d1 == 2 && (d2 < 0 || d2 > 0xFFFFFFL))) {
+        reply(h, F("bad"));
+        break;
+      }
+      ledMode = (LedMode)d1;
+      if (ledMode == LED_COLOUR) {
+        ledColour = (uint32_t)d2;
+      }
+      reply(h, F("ok"));
+      break;
+    case 133:  // LED brightness D1 1..255 (default 10), for every mode and the low battery flash; until restart
+      if (d1 < 1 || d1 > 255) {
+        reply(h, F("bad"));
+        break;
+      }
+      ledBrightness = d1;
+      reply(h, F("ok"));
+      break;
     case 131: {  // settings: {H_<gain x100>,<direction>,<learning>,<Kp x10>,<Ki x10>,<push deg>,<push ms>,
-                 //            <impact 0.1 g>,<rest target / 100>,<range>,<turn coast ms>}
+                 //            <impact 0.1 g>,<rest target / 100>,<range>,<turn coast ms>,<LED mode>,<LED brightness>}
       int values[] = {(int)lround(gyro::getGain() * 100), clockwise, learnSign, (int)lround(straightKp * 10),
                       (int)lround(straightKi * 10), pushDeg, (int)pushMs, bumpLimit, gyro::getRestTarget() / 100,
-                      gyro::getRange(), (int)lround(turnLead * 1000)};
+                      gyro::getRange(), (int)lround(turnLead * 1000), ledMode, ledBrightness};
       Serial.print('{');
       Serial.print(h);
       Serial.print('_');
@@ -844,24 +867,31 @@ static void readButton() {
   }
 }
 
-// standby: breathing violet (blue while a client is connected), driving violet;
-// low battery: a red flash every 3 s
+// N:132: off (default), a fixed colour, or status (at the N:133 brightness): standby breathing violet (blue while a client is
+// connected), driving violet. In every mode a low battery shows as a red flash every 3 s.
 static void showLed() {
   static unsigned long last = 0;
   if (millis() - last < 20) {
     return;
   }
   last = millis();
-  CRGB colour = CRGB::Violet;
-  uint8_t level = 40;
-  if (mode == STANDBY) {
-    colour = linked ? CRGB::Blue : CRGB::Violet;
-    unsigned int phase = millis() % 2000;
-    level = phase < 1000 ? phase / 10 : (2000 - phase) / 10;
+  CRGB colour = CRGB::Black;
+  uint8_t level = 0;
+  if (ledMode == LED_COLOUR) {
+    colour = CRGB(ledColour);
+    level = ledBrightness;
+  } else if (ledMode == LED_STATUS) {
+    colour = CRGB::Violet;
+    level = ledBrightness;
+    if (mode == STANDBY) {  // breathing: 0 .. brightness .. 0 in 2 s
+      colour = linked ? CRGB::Blue : CRGB::Violet;
+      unsigned long phase = millis() % 2000;
+      level = (phase < 1000 ? phase : 2000 - phase) * ledBrightness / 1000;
+    }
   }
   if (lowBattery && millis() % 3000 < 300) {
     colour = CRGB::Red;
-    level = 60;
+    level = ledBrightness;
   }
   led[0] = colour;
   FastLED.setBrightness(level);

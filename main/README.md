@@ -102,9 +102,11 @@ First used on car 2 on 2026-12-03 (about 15 s for backup, write and verify).
 - **Link watchdog:** the ESP32 passes on its client's heartbeat once a second. After the first one,
   driving stops when no message arrives for 2 s. `N:100` (sent by the ESP32 when its client leaves)
   switches the watchdog off again, so clients without heartbeats work as before.
-- **Battery:** measured every 20 ms and smoothed; below 7.0 V for 5 s the LED flashes red every 3 s,
-  until the voltage is above 7.2 V again.
-- **LED:** standby breathing violet (blue while a client is connected), driving violet.
+- **Battery:** measured every 20 ms and smoothed; below 7.0 V for 5 s the LED flashes red every 3 s
+  (also when the LED is off), until the voltage is above 7.2 V again.
+- **LED:** off after a start. `N:132` switches it: status colours (standby breathing violet, blue
+  while a client is connected, driving violet) or a fixed colour. `N:133` sets the brightness (10 of
+  255 after a start) for every mode and the low battery flash.
 - **Mode button:** stop.
 - Nothing blocks the loop: a servo move runs in the background (powered for 0.5 s).
 - `{ready}` is sent once after a start, so a reset of the UNO shows up in the web page's received list.
@@ -138,7 +140,9 @@ Messages are flat JSON objects in `{}`. `H` is an optional tag echoed in the rep
 | `N:126 D1` | gyro gain D1 / 100 (50..2000) for a chip that reads too little, kept in EEPROM (byte 5 = 0xA7, 6–7 value) | `{H_ok}` |
 | `N:129 D1` | gyro direction: 1 / -1 set it (spins no longer change it), 0 learn it from spins again; kept in EEPROM | `{H_ok}` / `{H_bad}` |
 | `N:130 D1 D2` | straight hold: D1 Kp × 10 (PWM steps per degree, default 20), D2 Ki × 10 (per degree-second, default 0); 0..200 each, until the next start | `{H_ok}` / `{H_bad}` |
-| `N:131` | settings: gain × 100, direction, learning (1/0), Kp × 10, Ki × 10, push degrees, push ms, impact (0.1 g), rest target / 100, gyro range, turn coasting ms | `{H_<11 numbers>}` |
+| `N:131` | settings: gain × 100, direction, learning (1/0), Kp × 10, Ki × 10, push degrees, push ms, impact (0.1 g), rest target / 100, gyro range, turn coasting ms, LED mode, LED brightness | `{H_<13 numbers>}` (11 before 2026-12-06: no LED fields) |
+| `N:132 D1 D2` | LED: D1 0 off (the default after a start), 1 status colours, 2 fixed colour D2 = 0xRRGGBB as a number (e.g. 16744448 = orange), until the next start | `{H_ok}` / `{H_bad}` |
+| `N:133 D1` | LED brightness 1..255 (10 after a start), for every mode and the low battery flash, until the next start | `{H_ok}` / `{H_bad}` |
 | (from the car) | bumped into something and stopped | `{blocked}` |
 
 Gone with the rewrite: distance sensor (`N:21`, obstacle and follow modes), line tracking (`N:101`),

@@ -1,7 +1,7 @@
 #pragma once
 #include "Arduino.h"
 struct CRGB {
-  enum Code : uint32_t { Red = 0xFF0000, Green = 0x008000, Blue = 0x0000FF, Violet = 0xEE82EE };
+  enum Code : uint32_t { Black = 0, Red = 0xFF0000, Green = 0x008000, Blue = 0x0000FF, Violet = 0xEE82EE };
   uint32_t value;
   CRGB(uint32_t v = 0) : value(v) {}
 };

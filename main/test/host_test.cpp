@@ -744,10 +744,10 @@ int main() {
     check("N:130 out of range: {k_bad}", replies() == "{k_bad}");
     send("{\"N\":131,\"H\":\"s\"}");
     r = replies();
-    int v[11] = {0};
-    int got = sscanf(r.c_str(), "{s_%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d}", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6],
-                     &v[7], &v[8], &v[9], &v[10]);
-    check("N:131: settings readout", got == 11 && v[0] == 100 && v[1] == 1 && v[2] == 1 && v[3] == 20 && v[4] == 20
+    int v[13] = {0};
+    int got = sscanf(r.c_str(), "{s_%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d}", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5],
+                     &v[6], &v[7], &v[8], &v[9], &v[10], &v[11], &v[12]);
+    check("N:131: settings readout", got == 13 && v[11] == 0 && v[12] == 10 && v[0] == 100 && v[1] == 1 && v[2] == 1 && v[3] == 20 && v[4] == 20
           && v[5] == 10 && v[6] == 400 && v[9] == 1 && v[10] == (int)lround(turnLead * 1000), r);
     send("{\"N\":130,\"D1\":20,\"D2\":0}");
     drift = 0;
@@ -755,6 +755,47 @@ int main() {
     physicalRate = 0;
     fake::gyroZ = 0;
     reset();
+  }
+  {  // LED: off by default, status colours or a fixed colour on request; a low battery always flashes red
+    run(100);
+    bool offAtStart = fake::ledLevel == 0 || fake::ledColour == 0;
+    send("{\"N\":132,\"D1\":1,\"H\":\"l\"}");
+    run(1500);
+    std::string r = replies();
+    bool status = fake::ledLevel > 0 && fake::ledLevel <= 10
+                  && (fake::ledColour == CRGB::Blue || fake::ledColour == CRGB::Violet);
+    send("{\"N\":132,\"D1\":2,\"D2\":16744448,\"H\":\"l\"}");  // 0xFF8000
+    run(100);
+    r += replies();
+    bool colour = fake::ledColour == 0xFF8000 && fake::ledLevel == 10;
+    send("{\"N\":133,\"D1\":40,\"H\":\"l\"}");
+    run(100);
+    r += replies();
+    bool brighter = fake::ledLevel == 40;
+    send("{\"N\":133,\"D1\":0,\"H\":\"l\"}");
+    r += replies();
+    send("{\"N\":133,\"D1\":10}");
+    run(100);
+    replies();
+    send("{\"N\":132,\"D1\":3,\"H\":\"l\"}");
+    r += replies();
+    send("{\"N\":132,\"D1\":0,\"H\":\"l\"}");
+    run(100);
+    r += replies();
+    bool off = fake::ledLevel == 0 || fake::ledColour == 0;
+    setBattery(6.5);
+    bool flashed = false;
+    for (int i = 0; i < 9000 && !flashed; i += 20) {
+      run(20);
+      flashed = fake::ledColour == CRGB::Red && fake::ledLevel == 10;
+    }
+    setBattery(8.0);
+    run(6000);
+    check("N:132/133 LED: off at start, status dim, colour 0xFF8000 at brightness 10, N:133 40 brighter, 0 bad, "
+          "D1 3 bad, off again; low battery flashes red (dim) when off",
+          offAtStart && status && colour && brighter && off && flashed && r == "{l_ok}{l_ok}{l_ok}{l_bad}{l_bad}{l_ok}",
+          r);
+    replies();
   }
   {  // dead band: only standing still, on the chip's reading
     run(2000);
