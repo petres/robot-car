@@ -3,6 +3,7 @@
 usage (from web/): pixi run test-backend   (needs ports 8899, 18100, 18180, 18181)
 """
 import json
+import math
 import os
 import subprocess
 import sys
@@ -453,6 +454,14 @@ try:
     Image.new('RGB', (640, 480), (90, 90, 90)).save(plain, 'JPEG')
     drawn = overlay.annotate(plain.getvalue(), 60, grid=True, floor={'left': -8, 'right': 8, 'camera_height': 2})
     check('floor view drawn on a photo', drawn != overlay.annotate(plain.getvalue(), 60, grid=True))
+    # a camera turned 3° right of the heading: straight ahead (and the track's middle) left of the photo's middle
+    ahead = overlay.column_at(0, 640, 60, 3)
+    _, _, yawed, _ = overlay.floor_view(640, 480, 60, {'left': -8, 'right': 8, 'camera_height': 2,
+                                                       'horizon': 0.625, 'yaw': 3})
+    check('camera yaw: 0° left of the middle, degrees_at inverts column_at, track centred on straight ahead',
+          abs(ahead - (320 - f * math.tan(math.radians(3)))) < 0.01
+          and abs(overlay.degrees_at(ahead, 640, 60, 3)) < 1e-9
+          and all(abs((xl + xr) / 2 - ahead) < 1 for d, _, xl, xr in yawed if d >= 50), (ahead, yawed))
     # /measure: a point of a photo from the camera geometry (test car: 16 cm wide, 10 high, camera 2 cm, fov 60)
     shot = requests.get(API + '/photo', timeout=10).headers.get('X-Shot')
     f800 = overlay.focal(800, 60)
@@ -527,9 +536,12 @@ try:
     check('/approach with a photo from before the car moved: refused', r.status_code == 409, r.text)
     r = requests.get(API + '/approach', params={'shot': shot, 'box': '1,2,3'}, timeout=10)
     check('/approach with a bad box: refused', r.status_code == 400, r.text)
-    r = requests.get(API + '/move', params={'dir': 'forward', 'ms': 50, 'speed': 1, 'photo': 1}, timeout=10).json()
-    r = requests.get(API + '/approach', params={'shot': r['photo'], 'box': target_box(), 'size_cm': 20, 'cm': 25,
-                                                'speed': 78}, timeout=60).json()
+    for _ in range(4):  # the fake stream sends a garbage frame every 4th (stream parser test): photo again
+        r = requests.get(API + '/move', params={'dir': 'forward', 'ms': 50, 'speed': 1, 'photo': 1}, timeout=10).json()
+        r = requests.get(API + '/approach', params={'shot': r['photo'], 'box': target_box(), 'size_cm': 20, 'cm': 25,
+                                                    'speed': 78}, timeout=60).json()
+        if 'cannot be read' not in r.get('error', ''):
+            break
     check('/approach against a wall (picture does not change): stops stuck after one step',
           r.get('reason') == 'stuck' and len([s for s in r.get('steps', []) if 'cm' in s]) == 1, r)
     # back to the start

@@ -7,7 +7,7 @@
             <g stroke="#ffe600">
                 <line v-for="t in degreeTicks" :key="'d' + t.deg" :x1="t.x" y1="0" :x2="t.x"
                     :y2="font * (t.major ? 0.9 : 0.45)" />
-                <line :x1="size.w / 2" :y1="font * 2.3" :x2="size.w / 2" :y2="size.h - font" stroke-opacity="0.5"
+                <line :x1="ahead" :y1="font * 2.3" :x2="ahead" :y2="size.h - font" stroke-opacity="0.5"
                     :stroke-dasharray="`${font * 0.5} ${font * 0.5}`" />
                 <line v-for="x in columns" :key="'c' + x" :x1="x" :y1="size.h" :x2="x" :y2="size.h - font * 0.5"
                     stroke-opacity="0.8" />
@@ -69,6 +69,7 @@ defineProps({
 const img = ref(null)
 const size = ref(null)  // the stream picture's own size in pixels (changes with the resolution)
 const fov = ref(DEFAULT_FOV_DEG)
+const yaw = ref(0)  // degrees the camera points right of the car's heading
 const car = ref(null)  // GET /api/car: sizes in cm, camera geometry
 
 let timer = null
@@ -84,6 +85,7 @@ onMounted(() => {
         .then((response) => {
             car.value = response.data
             fov.value = Number(response.data.camera_fov_deg) || DEFAULT_FOV_DEG
+            yaw.value = Number(response.data.camera_yaw_deg) || 0
         })
         .catch(() => {})
     measure()
@@ -94,13 +96,18 @@ onUnmounted(() => clearInterval(timer))
 const font = computed(() => Math.max(11, size.value.w / 45))
 const line = computed(() => Math.max(1, size.value.w / 400))
 
+const rad = (deg) => (deg * Math.PI) / 180
+const focal = computed(() => size.value.w / 2 / Math.tan(rad(fov.value / 2)))
+// the column of a direction deg degrees right of the car's heading (as server/overlay.py column_at)
+const columnAt = (deg) => size.value.w / 2 + focal.value * Math.tan(rad(deg - yaw.value))
+const ahead = computed(() => columnAt(0))
+
 const degreeTicks = computed(() => {
     const w = size.value.w
     const half = fov.value / 2
-    const focal = w / 2 / Math.tan((half * Math.PI) / 180)
     const ticks = []
-    for (let deg = -Math.floor(half / 5) * 5; deg <= half; deg += 5) {
-        const x = w / 2 + focal * Math.tan((deg * Math.PI) / 180)
+    for (let deg = Math.floor((yaw.value - half) / 5) * 5 - 5; deg <= yaw.value + half + 5; deg += 5) {
+        const x = columnAt(deg)
         if (x >= 0 && x < w) {
             ticks.push({ deg, x, major: deg % 10 === 0 })
         }
@@ -128,24 +135,27 @@ const floor = computed(() => {
         return null
     }
     const { w, h } = size.value
-    const f = w / 2 / Math.tan((fov.value / 2 * Math.PI) / 180)
+    const f = focal.value
     const camH = Number(c.camera_height_cm)
     const offset = Number(c.camera_offset_cm || 0)
     const left = -c.width_cm / 2 - offset
     const right = c.width_cm / 2 - offset
     const horizon = Number(c.camera_horizon ?? 0.5) * h
     const near = camH * f / (h - horizon)
+    const column = (side, d) => columnAt(Math.atan2(side, d) * 180 / Math.PI)
     const lines = [left, right].map((side) => {
         let d0 = near
-        let x0 = w / 2 + f * side / d0
+        let x0 = column(side, d0)
         if (x0 < 0 || x0 > w) {  // enters the picture through its side edge, farther away
-            d0 = f * Math.abs(side) / (w / 2)
-            x0 = side < 0 ? 0 : w
+            const edge = x0 < 0 ? 0 : w
+            const slope = Math.tan(Math.atan((edge - w / 2) / f) + rad(yaw.value))
+            d0 = slope && side / slope > near ? side / slope : near
+            x0 = edge
         }
-        return [x0, horizon + f * camH / d0, w / 2 + f * side / TRACK_FAR_CM, horizon + f * camH / TRACK_FAR_CM]
+        return [x0, horizon + f * camH / d0, column(side, TRACK_FAR_CM), horizon + f * camH / TRACK_FAR_CM]
     })
     const marks = FLOOR_MARKS_CM.filter((d) => d > near)
-        .map((d) => ({ d, y: horizon + f * camH / d, xl: w / 2 + f * left / d, xr: w / 2 + f * right / d }))
+        .map((d) => ({ d, y: horizon + f * camH / d, xl: column(left, d), xr: column(right, d) }))
     const labels = []
     LABEL_ORDER_CM.forEach((d) => {
         const m = marks.find((m) => m.d === d)

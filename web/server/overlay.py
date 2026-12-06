@@ -1,6 +1,7 @@
 """Scales drawn onto photos for agents (grid=1): the angle from straight ahead along the top edge,
 pixel positions along the bottom and left edges (for boxes), a dashed centre line, and the floor in
 perspective: the horizon, the car's track (where its sides pass) and floor distances in cm on the right.
+Angles count from the car's heading: with a camera turned a little (yaw), straight ahead is off the photo's middle.
 Also boxes (approach targets).
 An agent reads "the door is at +12°" off the scale instead of working it out from pixels."""
 import io
@@ -23,14 +24,15 @@ def focal(width, fov_deg):
     return width / 2 / math.tan(math.radians(fov_deg / 2))
 
 
-def column_at(deg, width, fov_deg):
-    """Pixel column of a direction `deg` degrees right of straight ahead."""
-    return width / 2 + focal(width, fov_deg) * math.tan(math.radians(deg))
+def column_at(deg, width, fov_deg, yaw_deg=0.0):
+    """Pixel column of a direction `deg` degrees right of the car's heading (straight ahead); yaw_deg: how far
+    the camera points right of the heading."""
+    return width / 2 + focal(width, fov_deg) * math.tan(math.radians(deg - yaw_deg))
 
 
-def degrees_at(x, width, fov_deg):
-    """Direction of pixel column x: degrees right of straight ahead (negative: left)."""
-    return math.degrees(math.atan((x - width / 2) / focal(width, fov_deg)))
+def degrees_at(x, width, fov_deg, yaw_deg=0.0):
+    """Direction of pixel column x: degrees right of the car's heading (negative: left)."""
+    return math.degrees(math.atan((x - width / 2) / focal(width, fov_deg))) + yaw_deg
 
 
 def _font(size):
@@ -46,20 +48,28 @@ def floor_view(width, height, fov_deg, floor, far_cm=TRACK_FAR_CM):
     the top of the car's cross-section standing d cm ahead, with car_height in floor). floor: dict with left, right
     (the car's sides in cm, relative to the camera, left negative), camera_height (cm) and horizon (the row of
     the horizon as a share of the photo height; 0.5 for a level camera). A pinhole camera: the floor point d cm
-    ahead and X cm to the side is at column w/2 + F X / d, row horizon + F H / d."""
+    ahead and X cm to the side is at column w/2 + F X / d, row horizon + F H / d (yaw: the camera points that
+    many degrees right of the heading, which shifts the columns)."""
     f = focal(width, fov_deg)
     cam_h = floor['camera_height']
+    yaw = floor.get('yaw', 0.0)
     horizon = floor.get('horizon', 0.5) * height
     near = cam_h * f / (height - horizon)  # the floor's nearest visible point (bottom row)
+
+    def column(side, d):
+        return column_at(math.degrees(math.atan2(side, d)), width, fov_deg, yaw)
+
     lines = []
     for side in (floor['left'], floor['right']):
         d0 = near
-        x0 = width / 2 + f * side / d0
+        x0 = column(side, d0)
         if not 0 <= x0 <= width:  # enters the picture through its side edge, farther away
-            d0 = f * abs(side) / (width / 2)
-            x0 = 0 if side < 0 else width
-        lines.append((x0, horizon + f * cam_h / d0, width / 2 + f * side / far_cm, horizon + f * cam_h / far_cm))
-    marks = [(d, horizon + f * cam_h / d, width / 2 + f * floor['left'] / d, width / 2 + f * floor['right'] / d)
+            edge = 0 if x0 < 0 else width
+            slope = math.tan(math.radians(degrees_at(edge, width, fov_deg, yaw)))
+            d0 = side / slope if slope and side / slope > near else near
+            x0 = edge
+        lines.append((x0, horizon + f * cam_h / d0, column(side, far_cm), horizon + f * cam_h / far_cm))
+    marks = [(d, horizon + f * cam_h / d, column(floor['left'], d), column(floor['right'], d))
              for d in FLOOR_MARKS_CM if d > near]
     outlines = []
     if floor.get('car_height'):  # the car's cross-section (width x height) standing at these distances
@@ -67,7 +77,7 @@ def floor_view(width, height, fov_deg, floor, far_cm=TRACK_FAR_CM):
     return horizon, lines, marks, outlines
 
 
-def annotate(jpeg, fov_deg, grid=True, box=None, floor=None, quality=88):
+def annotate(jpeg, fov_deg, grid=True, box=None, floor=None, quality=88, yaw_deg=0.0):
     """The JPEG with the scales (grid) and/or a box (x1, y1, x2, y2 in its pixels) drawn on it; with the scales
     the floor in perspective if given (see floor_view): horizon, the car's track, distances in cm."""
     img = Image.open(io.BytesIO(jpeg)).convert('RGBA')
@@ -84,16 +94,17 @@ def annotate(jpeg, fov_deg, grid=True, box=None, floor=None, quality=88):
 
     if grid:
         half = fov_deg / 2
-        for deg in range(-int(half) // 5 * 5, int(half) + 1, 5):
-            x = column_at(deg, w, fov_deg)
+        for deg in range(int(yaw_deg - half) // 5 * 5 - 5, int(yaw_deg + half) + 6, 5):
+            x = column_at(deg, w, fov_deg, yaw_deg)
             if not 0 <= x < w:
                 continue
             major = deg % 10 == 0
             d.line([(x, 0), (x, size * (0.9 if major else 0.45))], fill=COLOUR + (255,), width=line)
             if major and abs(x - w / 2) < w / 2 - size:
                 label((x, size), f'{deg:+d}°' if deg else '0°', 'mt')
-        for y in range(int(size * 2.3), h - size, size):  # dashed centre line, below the degree labels
-            d.line([(w / 2, y), (w / 2, y + size * 0.5)], fill=COLOUR + (120,), width=line)
+        ahead = column_at(0, w, fov_deg, yaw_deg)  # straight ahead (the heading), dashed below the degree labels
+        for y in range(int(size * 2.3), h - size, size):
+            d.line([(ahead, y), (ahead, y + size * 0.5)], fill=COLOUR + (120,), width=line)
         step = 100 if w <= 1000 else 200
         for x in range(step, w, step):
             d.line([(x, h), (x, h - size * 0.5)], fill=COLOUR + (200,), width=line)

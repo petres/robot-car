@@ -153,6 +153,11 @@ def twist(before, after):
     return (after - before + 180) % 360 - 180
 
 
+def camera_yaw(car):
+    """How many degrees the camera points right of the car's heading (config camera_yaw_deg; 0 if not given)."""
+    return float(car_geometry(car).get('camera_yaw_deg', 0) or 0)
+
+
 def car_floor(car):
     """The floor geometry for drawing it on photos (overlay.floor_view): the car's sides relative to the camera,
     camera height, horizon row; None without width_cm and camera_height_cm in the config."""
@@ -162,7 +167,7 @@ def car_floor(car):
         return None
     offset = float(g.get('camera_offset_cm', 0))  # camera right of the car's middle
     return {'left': -width / 2 - offset, 'right': width / 2 - offset, 'camera_height': float(height),
-            'horizon': float(g.get('camera_horizon', 0.5)), 'offset': offset,
+            'horizon': float(g.get('camera_horizon', 0.5)), 'offset': offset, 'yaw': camera_yaw(car),
             'car_height': float(g['height_cm']) if g.get('height_cm') else None}
 
 
@@ -187,8 +192,15 @@ def car_section(car, model=None):
     vertical = math.degrees(2 * math.atan(half * 3 / 4))  # the photos are 4:3
     camera = f'- Camera: {where + ", " if where else ""}' + (f'{height:g} cm above the floor, ' if height else '')
     lines.append(camera + f'looking straight ahead; it sees about {fov:g}° across and {vertical:.0f}° up and down.')
+    yaw = camera_yaw(car)
+    if yaw:
+        ahead = 0.5 - math.tan(math.radians(yaw)) / half / 2
+        lines.append(f'- The camera points {abs(yaw):g}° {"right" if yaw > 0 else "left"} of the car\'s heading: '
+                     f'straight ahead is at {ahead:.1%} of the photo width, not in the middle (the scales\' 0° and '
+                     'dashed line mark it; angles on the scale count from the heading).')
     lines.append(f'- To face something at pixel column x of a photo w pixels wide, turn about '
-                 f'(x / w − 0.5) × {fov:g} degrees: right if positive, left if negative.')
+                 f'(x / w − 0.5) × {fov:g}' + (f' {"+" if yaw > 0 else "−"} {abs(yaw):g}' if yaw else '') +
+                 ' degrees: right if positive, left if negative (or read it off the scale).')
     focal = ', '.join(f'{round(w / 2 / half)} at {w} px' for w in PHOTO_WIDTHS)
     lines.append(f'- Distance from size: a thing W cm wide that is p pixels wide in the photo is about W × F / p cm '
                  f'away, with F = {focal} photo width. Example: a 6.5 cm wheel 70 px wide in an 800 px photo is about '
@@ -263,6 +275,7 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
     shot_ids = itertools.count(1)
     shots_lock = threading.Lock()
     fov = float(car_geometry(car)['camera_fov_deg'])
+    yaw = camera_yaw(car)
     floor = car_floor(car)
     model = DistanceModel.from_config(distance)
     pose = Pose()
@@ -334,7 +347,7 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
         if not grid and box is None:
             return frame
         try:
-            return overlay.annotate(frame, fov, grid=grid, box=box, floor=floor)
+            return overlay.annotate(frame, fov, grid=grid, box=box, floor=floor, yaw_deg=yaw)
         except Exception as e:  # not a decodable JPEG: the plain frame
             logger.warning('simple api: could not draw on the photo: %s', e)
             return frame
@@ -957,12 +970,12 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
                         reason = 'timeout'
                     if reason != 'max_steps':
                         break
-                    off = overlay.degrees_at((x1 + x2) / 2, width, fov)
+                    off = overlay.degrees_at((x1 + x2) / 2, width, fov, yaw)
                     expect = None
                     if abs(off) >= APPROACH_TURN_MIN_DEG:
                         turned, interrupted, blocked = turn_towards(off, motor)
                         steps.append({'turned': turned if off > 0 else -(turned or 0)})
-                        expect = width / 2
+                        expect = overlay.column_at(0, width, fov, yaw)
                         if blocked:
                             reason = 'blocked'
                             break
@@ -1058,7 +1071,8 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
 
     def measure_point(w, h, x, y, foot_y=None, x2=None, width_cm=None):
         f = overlay.focal(w, fov)
-        result = {'bearing_deg': round(overlay.degrees_at(x, w, fov), 1)}
+        bearing = overlay.degrees_at(x, w, fov, yaw)
+        result = {'bearing_deg': round(bearing, 1)}
         distance = None
         if width_cm is not None and x2 is not None and abs(x2 - x) >= 1:
             distance, result['distance_from'] = width_cm * f / abs(x2 - x), 'width'
@@ -1077,7 +1091,7 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
             result['note'] = 'no camera height in the config: give x2 + width_cm for a distance'
         if distance is None:
             return result
-        side = (x - w / 2) * distance / f  # right of the camera
+        side = distance * math.tan(math.radians(bearing))  # right of the camera, across the heading
         result.update(distance_cm=round(distance), side_cm=round(side + (floor['offset'] if floor else 0), 1))
         if floor is not None:
             result['height_cm'] = round(floor['camera_height'] + (floor['horizon'] * h - y) * distance / f, 1)
