@@ -19,6 +19,7 @@ const store = createStore({
         backendReachable: true,
         error: null,
         speed: storedSpeed(),  // keyboard/button speed and joystick maximum
+        scales: localStorage.getItem('scales') === '1',  // draw the agents' photo scales on the camera picture
     }),
     getters: {
         initialized(state) {
@@ -58,6 +59,10 @@ const store = createStore({
         },
         setError(state, message) {
             state.error = message ? { message, time: Date.now() } : null
+        },
+        setScales(state, on) {
+            state.scales = Boolean(on)
+            localStorage.setItem('scales', on ? '1' : '0')
         },
         setSpeed(state, speed) {
             state.speed = Math.max(0, Math.min(MAX_SPEED, Math.round(speed)))

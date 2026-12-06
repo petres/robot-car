@@ -12,10 +12,13 @@ EVERY_S = 0.25    # look at most this often
 LOW_IN_A_ROW = 2  # stuck after this many looks in a row below the threshold
 
 
-def thumb(jpeg):
-    """Small grey version of a JPEG for comparing, or None if it does not decode."""
+def thumb(jpeg, box=None):
+    """Small grey version of a JPEG (or of the part in box, x1, y1, x2, y2 in its pixels) for comparing, or
+    None if it does not decode."""
     try:
         img = Image.open(io.BytesIO(jpeg))
+        if box is not None:
+            return img.convert('L').crop(tuple(round(v) for v in box)).resize(THUMB, Image.Resampling.BOX)
         img.draft('L', (THUMB[0] * 2, THUMB[1] * 2))  # decodes at 1/2..1/8 size: fast
         return img.convert('L').resize(THUMB, Image.Resampling.BOX)
     except Exception:

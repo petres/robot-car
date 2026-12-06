@@ -32,6 +32,8 @@ import overlay
 from odometry import CURVE_FACTOR, DistanceModel, Pose
 from robot import led_brightness_command, led_command
 from stuck import EVERY_S, WINDOW_S, StuckWatch
+from stuck import change as stuck_difference
+from stuck import thumb as stuck_thumb
 from tracker import Tracker
 
 logger = logging.getLogger('api')
@@ -87,6 +89,8 @@ DEFAULT_APPROACH_WIDTH = 0.35   # /approach: stop when the thing is this share o
 MAX_APPROACH_STEPS, MAX_APPROACH_S = 25, 90
 APPROACH_TURN_MIN_DEG = 4       # /approach: turn towards the thing when it is this far off centre
 DEFAULT_APPROACH_SPEED = 80
+APPROACH_GROWTH_SHARE = 0.3     # /approach: after a step forward the thing must grow by this share of what the
+APPROACH_NOT_CLOSER_STEPS = 2   # ... step should make it grow (2 % without a distance); else, this often: not_closer
 
 
 class Failed(Exception):
@@ -350,8 +354,9 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
             return None
         check_pose()
         info = pose.as_dict()
-        if pose_state['note']:
+        if pose_state['note']:  # said once, in the next answer
             info['note'] = pose_state['note']
+            pose_state['note'] = None
         return info
 
     def after_move(result, photo, framesize=None, grid=False):
@@ -435,6 +440,18 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
         finally:
             stop_driving()
         return interrupt.is_set(), blocked or blocked_since(since), stuck
+
+    def still(before, after, box):
+        """True if two pictures (JPEG) are as good as the same around box (x1, y1, x2, y2, widened by half
+        on each side): a step that moved nothing. Around the thing: far away it is small, and a step towards
+        it changes little else in the picture."""
+        if stuck_change <= 0:
+            return False
+        x1, y1, x2, y2 = box
+        w, h = x2 - x1, y2 - y1
+        around = (x1 - w / 2, y1 - h / 2, x2 + w / 2, y2 + h / 2)
+        a, b = stuck_thumb(before, around), stuck_thumb(after, around)
+        return a is not None and b is not None and stuck_difference(a, b) < stuck_change
 
     def stuck_watch(direction):
         """Watch the picture while driving (not when turning on the spot: the picture always changes then)."""
@@ -792,6 +809,7 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
             start = time.monotonic()
             reason = 'max_steps'
             frame = raw
+            not_closer = 0
             with holding(framesize):
                 for _ in range(MAX_APPROACH_STEPS):
                     x1, y1, x2, y2 = tracker.box
@@ -824,10 +842,12 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
                         else:  # no distance: steps by how far it still has to grow
                             share = seen / (width_share * width)
                             ms = 900 if share < 0.4 else 600 if share < 0.7 else 350
-                        interrupted, blocked, stuck, driven = tracked_drive('forward', ms, speed)
+                        before, before_box = frame, tracker.visible_box()
+                        interrupted, blocked, stuck, driven = tracked_drive('forward', ms, speed,
+                                                                            watch=stuck_watch('forward'))
                         steps.append({'ms': ms} if driven is None else {'ms': ms, 'cm': driven})
-                        if blocked:
-                            reason = 'blocked'
+                        if blocked or stuck:
+                            reason = 'blocked' if blocked else 'stuck'
                             break
                     for attempt in range(3):  # a frame broken on the way does not end the approach
                         frame = settled_frame(framesize)
@@ -842,6 +862,22 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
                         reason = 'lost'
                         break
                     steps[-1]['box'] = list(tracker.visible_box())
+                    if expect is None:  # a step forward: did it come closer?
+                        if still(before, frame, before_box):  # steps are too short for the watch on the way
+                            if steps[-1].get('cm'):  # it went nowhere
+                                now = heading()
+                                pose.add(-steps[-1]['cm'], now, now, sure=False)
+                                steps[-1]['cm'] = 0.0
+                            reason = 'stuck'
+                            break
+                        grew = (found[2] - found[0]) / seen
+                        wanted = 1.02
+                        if away and steps[-1].get('cm') and away - steps[-1]['cm'] > 1:
+                            wanted = 1 + APPROACH_GROWTH_SHARE * (away / (away - steps[-1]['cm']) - 1)
+                        not_closer = not_closer + 1 if grew < wanted else 0
+                        if not_closer >= APPROACH_NOT_CLOSER_STEPS:
+                            reason = 'not_closer'  # it follows a patch that does not grow: lost, or pushing
+                            break
             seen = tracker.visible_box()
             result = {'valid': True, 'reached': reason == 'reached', 'reason': reason, 'box': list(seen),
                       'steps': steps, 'ms': round((time.monotonic() - start) * 1000),

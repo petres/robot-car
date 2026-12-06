@@ -73,6 +73,18 @@ check('Wi-Fi signal in the status line', (await evaluate('document.querySelector
     await evaluate('document.querySelector(".status-line").innerText'))
 check('no servo buttons without config servo', !(await evaluate('document.body.innerText')).includes('←|→'))
 check('full page connects to the car', /green/.test(await evaluate('document.querySelector(".status-line span").className')))
+check('no scales on the camera picture by default', await evaluate('document.querySelector("svg text") === null'))
+// a plain 640x480 picture: the fake camera's stream sends broken frames on purpose, which Chrome gives up on
+await evaluate(`(() => { const c = document.createElement('canvas'); c.width = 640; c.height = 480;
+    document.querySelector('img').src = c.toDataURL('image/jpeg') })()`)
+await evaluate('[...document.querySelectorAll("a")].find((a) => a.innerText === "scales").click()')
+await sleep(2500)
+const scaleTexts = await evaluate('[...document.querySelectorAll("svg text")].map((t) => t.textContent)')
+check('scales: degrees along the top, pixels along the edges', Array.isArray(scaleTexts) && scaleTexts.includes('0°')
+    && scaleTexts.includes('+20°') && scaleTexts.includes('-20°') && scaleTexts.includes('100'), JSON.stringify(scaleTexts))
+await evaluate('[...document.querySelectorAll("a")].find((a) => a.innerText === "scales").click()')
+await sleep(300)
+check('scales off again (remembered in localStorage)', await evaluate('document.querySelector("svg text") === null && localStorage.getItem("scales") === "0"'))
 
 let n = carCommands().length
 await key('keyDown', 'ArrowUp', 38); await sleep(300)

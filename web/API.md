@@ -131,7 +131,10 @@ It turns towards the thing when it is more than 4° off centre, otherwise steps 
 `size_cm` and the calibration, else by its size in the picture), takes a photo after each step and finds the
 thing again (it may reach out of the picture, at least half of it must stay in). Ends with `reason`:
 `reached`, `too_close` (it reaches below the picture or fills it), `lost` (not found again: look and mark
-it anew), `blocked`, `interrupted` (`/stop`), `timeout` (90 s) or `max_steps` (25).
+it anew), `stuck` (the picture did not change on a step: pushing against something), `not_closer` (two
+steps in a row and the box did not grow as it should: it follows something else, e.g. a plain wall or door;
+look and mark it anew, preferably with some detail in the box), `blocked`, `interrupted` (`/stop`),
+`timeout` (90 s) or `max_steps` (25).
 
 Answer: `{"valid": true, "reached": true, "reason": "reached", "box": [300, 120, 520, 330], "photo":
 "/shots/31.jpg", "steps": [{"turned": 15, "box": [...]}, {"ms": 900, "cm": 12.1, "box": [...]}, ...],
@@ -156,7 +159,7 @@ With the distance calibration the server keeps an estimated position: `x_cm`, `y
 `y` along heading 0 (where the car faced when it was switched on), `x` to the right of it. Each move adds
 its estimated distance in the direction of the gyro heading. `error_cm` is a rough guess of how far off it
 may be: 10 % of the distance driven, plus 15 cm for each move that ended `blocked` or `stuck`. A restart of
-the car's controller sets heading and position back to 0 (`pose.note` says so).
+the car's controller sets heading and position back to 0 (`pose.note` says so, once, in the next answer).
 
 - `GET /pose` → `{"valid": true, "calibrated": true, "pose": {"x_cm": 12, "y_cm": 40, "error_cm": 6,
   "start_heading_deg": 69}, "heading_deg": 87}`; `reset=1` makes the current place and direction the start

@@ -4,7 +4,8 @@
             <div class="my-2 flex items-center">
                 <button class="mr-2" @click="r.connect" :disabled="store.getters.connected">Connect</button>
                 <button class="mr-2" @click="r.disconnect" :disabled="!store.getters.connected">Disconnect</button>
-                <router-link to="/" class="ml-auto">full screen</router-link>
+                <label class="ml-auto mr-3"><input type="checkbox" v-model="scales" /> scales</label>
+                <router-link to="/">full screen</router-link>
             </div>
             <status-line />
             <div v-if="status" class="mt-1 text-gray-500">
@@ -27,7 +28,7 @@
             </div>
         </div>
         <div class="text-right">
-            <img class="w-full min-h-80" src="/api/stream" alt="camera" />
+            <camera-view :scales="scales" img-class="w-full min-h-80" />
             <a class="text-xs" :href="store.getters.stream" target="_blank">{{ store.getters.stream }}</a>
         </div>
         <div id="controls" @keydown="drive.keydown" @keyup="drive.keyup" tabindex="0">
@@ -75,6 +76,7 @@
 import { ref, computed } from 'vue'
 import { useStore } from 'vuex'
 
+import CameraView from '@/CameraView.vue'
 import JoystickControl from '@/JoystickControl.vue'
 import StatusLine from '@/StatusLine.vue'
 import { useDrive } from '@/drive.js'
@@ -93,6 +95,11 @@ const message = ref(`{
 const speed = computed({
     get: () => store.state.speed,
     set: (v) => store.commit('setSpeed', v),
+})
+
+const scales = computed({
+    get: () => store.state.scales,
+    set: (v) => store.commit('setScales', v),
 })
 
 const status = computed(() => store.state.status)

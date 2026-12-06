@@ -452,12 +452,15 @@ try:
             break
         except Exception:
             pass
-    x, y, h = world()
-    tx, ty = 60 - x, 200 - y
-    d = math.hypot(tx, ty)
-    cx = 400 + 400 / math.tan(math.radians(30)) * math.tan(math.atan2(tx, ty) - math.radians(h))
-    w = 20 * 400 / math.tan(math.radians(30)) / d
-    box = f'{cx - w / 2:.0f},{300 - 693 * 28 / d:.0f},{cx + w / 2:.0f},{300 + 693 * 2 / d:.0f}'
+
+    def target_box():
+        x, y, h = world()
+        tx, ty = 60 - x, 200 - y
+        d = math.hypot(tx, ty)
+        cx = 400 + 400 / math.tan(math.radians(30)) * math.tan(math.atan2(tx, ty) - math.radians(h))
+        w = 20 * 400 / math.tan(math.radians(30)) / d
+        return f'{cx - w / 2:.0f},{300 - 693 * 28 / d:.0f},{cx + w / 2:.0f},{300 + 693 * 2 / d:.0f}'
+    box = target_box()
     t = time.monotonic()
     r = requests.get(API + '/approach', params={'shot': shot, 'box': box, 'size_cm': 20, 'cm': 60, 'grid': 1},
                      timeout=120).json()
@@ -474,6 +477,11 @@ try:
     check('/approach with a photo from before the car moved: refused', r.status_code == 409, r.text)
     r = requests.get(API + '/approach', params={'shot': shot, 'box': '1,2,3'}, timeout=10)
     check('/approach with a bad box: refused', r.status_code == 400, r.text)
+    r = requests.get(API + '/move', params={'dir': 'forward', 'ms': 50, 'speed': 1, 'photo': 1}, timeout=10).json()
+    r = requests.get(API + '/approach', params={'shot': r['photo'], 'box': target_box(), 'size_cm': 20, 'cm': 25,
+                                                'speed': 78}, timeout=60).json()
+    check('/approach against a wall (picture does not change): stops stuck after one step',
+          r.get('reason') == 'stuck' and len([s for s in r.get('steps', []) if 'cm' in s]) == 1, r)
     # back to the start
     r = requests.get(API + '/home', params={'face': 1}, timeout=60).json()
     x, y, h = world()
