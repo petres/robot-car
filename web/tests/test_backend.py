@@ -10,6 +10,9 @@ import time
 
 import requests
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'server'))
+from odometry import pwm_seconds  # noqa: E402
+
 TESTS = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.dirname(TESTS)
 HERE = os.path.join(TESTS, '.work')  # config, logs
@@ -30,7 +33,10 @@ def write_config(port=CAR):
     cfg = {'host': '127.0.0.1', 'api': {'port': port},
            'stream': {'port': CAM, 'path': 'stream', 'control_port': CTRL, 'rotate180': True,
                       'controls': {'gainceiling': 4}},
-           'servo': True, 'deadman_ms': 1000, 'log_dir': HERE, 'log_level': 'INFO',
+           'servo': True, 'deadman_ms': 1000,
+           'car': {'length_cm': 24, 'width_cm': 16, 'height_cm': 10, 'camera_height_cm': 2, 'camera_position': 'front centre'}, 'log_dir': HERE, 'log_level': 'INFO',
+           'distance': {'battery_v': 7.62, 'measured': [[v, t, round(0.3 * pwm_seconds(v, t, 40), 1)]
+                                                        for v in (70, 100, 150) for t in (1000, 2000)]},
            'uno': {'gyro_gain': 5.8, 'gyro_sign': -1, 'straight_kp': 2, 'straight_ki': 1, 'push_deg': 12,
                    'push_ms': 500}}
     with open(os.path.join(HERE, 'config.json'), 'w') as f:
@@ -100,6 +106,18 @@ try:
         check('uno settings: a typo is an error', False)
     except ValueError as e:
         check('uno settings: a typo is an error', 'gyro_gian' in str(e), e)
+    check('uno settings: led off / status / colour', [robot_module.led_command(v) for v in ('off', 'Status', '#ff8000')]
+          == [{'N': 132, 'D1': 0}, {'N': 132, 'D1': 1}, {'N': 132, 'D1': 2, 'D2': 0xFF8000}]
+          and robot_module.uno_settings({'led': 'off', 'gyro_rest': 1})[0] == ('led', {'N': 132, 'D1': 0}))
+    try:
+        robot_module.led_command('pink')
+        check('uno settings: led pink is an error', False)
+    except ValueError:
+        check('uno settings: led pink is an error', True)
+    p = robot_module.parse_settings('580,1,0,25,5,10,400,0,160,1,40,2,30')
+    check('N:131 answer with the LED mode and brightness parsed', p['led'] == 'colour' and p['led_brightness'] == 30, p)
+    check('uno settings: led_brightness', robot_module.uno_settings({'led_brightness': 5})
+          == [('led_brightness', {'N': 133, 'D1': 5})])
     p = robot_module.parse_settings('580,1,0,25,5,10,400,0,160,1,40')
     check('N:131 answer parsed', p == {'gyro_gain': 5.8, 'gyro_sign': 1, 'gyro_learning': False, 'straight_kp': 2.5,
                                         'straight_ki': 0.5, 'push_deg': 10, 'push_ms': 400, 'impact_g': 0, 'gyro_rest': 160,
@@ -185,8 +203,8 @@ try:
             if time.monotonic() - t0 > 3:
                 break
     check('stream sends new frames only (~5 fps, not 33)', 10 <= frames <= 20, f'{frames} frames in 3 s')
-    check('frames intact (real + tricky sizes, jpeg markers)',
-          sizes == {(real, True, True), (5000 + 2 + 4 + 2 + 30 + 2 + 28 + 2, True, True)}, sizes)
+    check('frames intact (tricky frames whole, all with jpeg markers)',
+          (5000 + 2 + 4 + 2 + 30 + 2 + 28 + 2, True, True) in sizes and all(a and b for _, a, b in sizes), sizes)
 
     # disconnect is quick and the car stops
     r, dt = post('/disconnect')
@@ -212,6 +230,16 @@ try:
 
     r = requests.get(API + '/', timeout=5)
     check('docs at /', r.ok and 'markdown' in r.headers['content-type'] and '/move?dir=' in r.text, r.headers['content-type'])
+    check('docs at /: this car\'s geometry appended', '## This car' in r.text and '24 cm long, 16 cm wide' in r.text
+          and 'front centre, 2 cm above the floor' in r.text and 'at least 11 cm free below' in r.text and 'F = 554 at 640 px, 693 at 800 px' in r.text,
+          r.text[r.text.find('## This car'):])
+    r = requests.get(API + '/car', timeout=5).json()
+    dist = r.pop('distance', None) or {}
+    check('/car: distance model fitted to the measured moves', 37 <= dist.get('p0', 0) <= 43
+          and abs(dist.get('k', 0) - 0.3) < 0.03, dist)
+    check('/car: config values plus the default field of view', r == {'valid': True, 'length_cm': 24, 'width_cm': 16,
+          'height_cm': 10,
+          'camera_height_cm': 2, 'camera_position': 'front centre', 'camera_fov_deg': 60}, r)
     r = requests.get(API + '/photo', timeout=10)
     check('/photo: a JPEG', r.ok and r.headers['content-type'] == 'image/jpeg' and r.content[:2] == b'\xff\xd8', r.status_code)
     import camera as camera_module
@@ -325,6 +353,191 @@ try:
           == [0, 89, 179, 269] and [(x['heading_deg'] - r['photos'][0]['heading_deg']) % 360 for x in r['photos']]
           == [0, 89, 179, 269] and ok_photos,
           f'{dt:.1f}s {r}')
+    # the UNO's LED
+    n = fake_log().count(' cmd ')
+    r = requests.get(API + '/led', params={'color': '#00ff00'}, timeout=5).json()
+    check('/led?color=: N:132 colour, answered ok', r.get('valid') and cmds_since(n)[0][1]['D2'] == 0x00FF00, r)
+    r = requests.get(API + '/led', params={'mode': 'status'}, timeout=5).json()
+    check('/led?mode=status', r.get('valid') and r['led'] == 'status', r)
+    n = fake_log().count(' cmd ')
+    r = requests.get(API + '/led', params={'mode': 'off', 'brightness': 4}, timeout=5).json()
+    check('/led?mode=off&brightness=4: both sent', r.get('valid') and r['brightness'] == 4
+          and [x['N'] for _, x in cmds_since(n)] == [132, 133], r)
+    r = requests.get(API + '/led', params={'brightness': 300}, timeout=5)
+    check('/led?brightness=300 refused', r.status_code == 400, r.text)
+    r = requests.get(API + '/led', params={'mode': 'disco'}, timeout=5)
+    check('/led?mode=disco refused', r.status_code == 400 and '#ff8000' in r.json()['error'], r.text)
+    # drive slowly with a photo every second on the way
+    n = fake_log().count(' cmd ')
+    t = time.monotonic()
+    r = requests.get(API + '/drive', params={'s': 2.3, 'speed': 60}, timeout=20).json()
+    dt = time.monotonic() - t
+    c = cmds_since(n)
+    photos = r.get('photos', [])
+    ok_photos = all(requests.get(API + x['url'], timeout=5).content[:2] == b'\xff\xd8' for x in photos)
+    check('/drive: soft start, holds, stops; photos at the start, every second while driving, after the stop',
+          r['valid'] and [x['D2'] for _, x in c if x['N'] == 102] == [20, 40, 60, 0]
+          and [x['moving'] for x in photos] == [False, True, True, False]
+          and [round(x['t']) for x in photos[1:3]] == [1, 2] and photos[-1]['t'] >= 2.3
+          and all(x['heading_deg'] is not None for x in photos) and ok_photos and 2.9 < dt < 5
+          and r['stuck'] is False and photos[2]['change'] > 5, f'{dt:.2f}s {r} {c}')
+    r = requests.get(API + '/drive', params={'s': 3, 'speed': 77}, timeout=20).json()
+    check('/drive: blocked by a bump, ends early with a photo after the stop', r.get('blocked') is True
+          and r['ms'] < 1000 and r['photos'][-1]['moving'] is False, r)
+    r = requests.get(API + '/drive', params={'s': 6, 'speed': 78}, timeout=20).json()
+    check('/drive: stuck (driving, picture unchanged) stops it', r.get('stuck') is True and not r['blocked']
+          and 2000 < r['ms'] < 3500, r)
+    r = requests.get(API + '/move', params={'dir': 'forward', 'ms': 3000, 'speed': 78}, timeout=20).json()
+    check('/move: stuck too', r.get('stuck') is True, r)
+    r = requests.get(API + '/drive', params={'dir': 'left'}, timeout=5)
+    check('/drive: no turning on the spot', r.status_code == 400 and '/turn' in r.json()['error'], r.text)
+    r = requests.get(API + '/drive', params={'s': 'nan'}, timeout=5)
+    check('/drive: s must be a number', r.status_code == 400, r.text)
+    res = {}
+    th = threading.Thread(target=lambda: res.update(r=requests.get(API + '/drive', params={'s': 10, 'every': 0.5},
+                                                                     timeout=20).json()))
+    t = time.monotonic()
+    th.start()
+    time.sleep(2.4)  # the first photo waits until the car has rested after the last move
+    requests.get(API + '/stop', timeout=5)
+    th.join()
+    dt = time.monotonic() - t
+    check('/drive: /stop ends it, photos every 0.5 s until then', res['r']['interrupted'] and dt < 4.5
+          and sum(x['moving'] for x in res['r']['photos']) >= 2, f'{dt:.2f}s {res}')
+    # photos with scales, distances, position, driving to a target and back (the fake car's little room)
+    from PIL import Image
+    import io as io_module
+    import math
+
+    def world():
+        lines = [l for l in fake_log().split('\n') if ' world ' in l]
+        x, y, h = lines[-1].split(' world ')[1].split()
+        return float(x), float(y), int(h)
+
+    post('/send', message='{"N":998}', client='W', seq=1)  # the car back at the start, heading 0
+    time.sleep(1.5)
+    requests.get(API + '/pose', params={'reset': 1}, timeout=5)
+    for _ in range(5):  # the fake camera sends a broken frame now and then (parser test): take a readable one
+        r = requests.get(API + '/photo', params={'grid': 1}, timeout=10)
+        try:
+            img = Image.open(io_module.BytesIO(r.content))
+            img.load()
+            break
+        except Exception:
+            img = None
+    check('/photo?grid=1: a readable photo, kept as a shot (X-Shot header)', img is not None and img.size == (800, 600)
+          and r.headers.get('X-Shot', '').startswith('/shots/'), r.headers)
+    raw = requests.get(API + '/photo', timeout=10).content
+    check('/photo?grid=1: scales drawn on it', img is not None and r.content != raw)
+    r = requests.get(API + '/', timeout=5)
+    check('docs at /: distance calibration listed', 'Distance: calibrated from 6 measured moves' in r.text,
+          r.text[r.text.find('- Distance'):][:200])
+    r = requests.get(API + '/move', params={'dir': 'forward', 'cm': 30}, timeout=10).json()
+    x, y, h = world()
+    check('/move?cm=30: drives about 30 cm (fake world), answer and position say so', abs(y - 30) < 5 and abs(x) < 1
+          and abs(r.get('cm', 0) - 30) < 3 and abs(r['pose']['y_cm'] - 30) < 3 and r['speed'] == 100,
+          f'world {x:.1f} {y:.1f} {r}')
+    r = requests.get(API + '/move', params={'dir': 'forward', 'cm': 500}, timeout=10)
+    check('/move?cm=500: too far for one move', r.status_code == 400 and '/goto' in r.json()['error'], r.text)
+    r = requests.get(API + '/move', params={'dir': 'left', 'cm': 5}, timeout=10)
+    check('/move?cm= with a turn on the spot refused', r.status_code == 400, r.text)
+    # mark the target in a photo, then /approach it
+    shot, img = None, None
+    for _ in range(5):
+        r = requests.get(API + '/move', params={'dir': 'forward', 'ms': 50, 'speed': 1, 'photo': 1}, timeout=10).json()
+        try:
+            data = requests.get(API + r['photo'], timeout=5).content
+            Image.open(io_module.BytesIO(data)).load()
+            shot = r['photo']
+            break
+        except Exception:
+            pass
+    x, y, h = world()
+    tx, ty = 60 - x, 200 - y
+    d = math.hypot(tx, ty)
+    cx = 400 + 400 / math.tan(math.radians(30)) * math.tan(math.atan2(tx, ty) - math.radians(h))
+    w = 20 * 400 / math.tan(math.radians(30)) / d
+    box = f'{cx - w / 2:.0f},{300 - 693 * 28 / d:.0f},{cx + w / 2:.0f},{300 + 693 * 2 / d:.0f}'
+    t = time.monotonic()
+    r = requests.get(API + '/approach', params={'shot': shot, 'box': box, 'size_cm': 20, 'cm': 60, 'grid': 1},
+                     timeout=120).json()
+    dt = time.monotonic() - t
+    x, y, h = world()
+    away = math.hypot(60 - x, 200 - y)
+    b = r.get('box', [0, 0, 0, 0])
+    check('/approach: turned towards the target and stopped about 60 cm before it', r.get('reached') is True
+          and abs(away - 60) < 12 and abs((b[0] + b[2]) / 2 - 400) < 60 and any('turned' in s for s in r['steps'])
+          and abs(r.get('distance_cm', 0) - 60) < 10, f'{dt:.1f}s world {x:.0f} {y:.0f} {h} away {away:.0f} {r}')
+    p = requests.get(API + r.get('photo', '/missing'), timeout=5)
+    check('/approach: final photo with the box', p.ok and p.content[:2] == b'\xff\xd8')
+    r = requests.get(API + '/approach', params={'shot': shot, 'box': box}, timeout=10)
+    check('/approach with a photo from before the car moved: refused', r.status_code == 409, r.text)
+    r = requests.get(API + '/approach', params={'shot': shot, 'box': '1,2,3'}, timeout=10)
+    check('/approach with a bad box: refused', r.status_code == 400, r.text)
+    # back to the start
+    r = requests.get(API + '/home', params={'face': 1}, timeout=60).json()
+    x, y, h = world()
+    hd = requests.get(API + '/pose', timeout=5).json()
+    check('/home?face=1: back at the start (within 10 cm), facing the way it started', r.get('reached') is True
+          and math.hypot(x, y) < 10 and min(h, 360 - h) <= 3 and abs(hd['pose']['x_cm']) < 3 and abs(hd['pose']['y_cm']) < 3,
+          f'world {x:.1f} {y:.1f} {h} {r} {hd}')
+    r = requests.get(API + '/goto', params={'x_cm': -40, 'y_cm': 40, 'heading_deg': 90}, timeout=60).json()
+    x, y, h = world()
+    check('/goto x -40 y 40, then facing 90', r.get('reached') is True and math.hypot(x + 40, y - 40) < 8
+          and abs(h - 90) <= 3, f'world {x:.1f} {y:.1f} {h} {r}')
+    r = requests.get(API + '/pose', params={'reset': 1}, timeout=5).json()
+    check('/pose?reset=1: here is the start, facing 90', abs(r['pose']['start_heading_deg'] - 90) <= 2
+          and r['pose']['x_cm'] == 0, r)
+    requests.get(API + '/move', params={'dir': 'forward', 'cm': 20}, timeout=10)
+    requests.get(API + '/turn', params={'dir': 'left', 'deg': 46}, timeout=10)
+    r = requests.get(API + '/home', timeout=60).json()
+    x, y, h = world()
+    check('/home: back at the new start, no turn at the end', r.get('reached') is True
+          and math.hypot(x + 40, y - 40) < 6 and 'turned' not in r['legs'][-1] and abs(h - 270) <= 5,
+          f'world {x:.1f} {y:.1f} {h} {r}')
+    r = requests.get(API + '/home', params={'face': 1}, timeout=60).json()
+    x, y, h = world()
+    check('/home?face=1 at the start: only turns to the start direction (90)', abs(h - 90) <= 3
+          and len(r['legs']) == 1, f'world {x:.1f} {y:.1f} {h} {r}')
+    r = requests.get(API + '/goto', params={'x_cm': 5}, timeout=10)
+    check('/goto without y_cm refused', r.status_code == 400, r.text)
+    # MCP: the same calls as tools
+    def rpc(method, params=None, mid=1):
+        r = requests.post(API + '/mcp', json={'jsonrpc': '2.0', 'id': mid, 'method': method, 'params': params or {}},
+                          timeout=60)
+        return r.json()
+
+    r = rpc('initialize', {'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 't'}})
+    res = r.get('result', {})
+    check('mcp initialize: tools, instructions with the steering tips and this car', res.get('protocolVersion')
+          == '2025-06-18' and 'tools' in res.get('capabilities', {}) and '## Steering tips' in res.get('instructions', '')
+          and '24 cm long' in res['instructions'], r)
+    n = requests.post(API + '/mcp', json={'jsonrpc': '2.0', 'method': 'notifications/initialized'}, timeout=5)
+    check('mcp notification: 202, no body', n.status_code == 202 and not n.content, n.status_code)
+    names = [t['name'] for t in rpc('tools/list').get('result', {}).get('tools', [])]
+    check('mcp tools/list', {'look', 'drive', 'move', 'turn', 'scan', 'approach', 'goto', 'home', 'pose', 'status', 'stop',
+                             'led', 'pan_camera'} == set(names), names)
+    r = rpc('tools/call', {'name': 'look', 'arguments': {}})
+    c = r.get('result', {}).get('content', [])
+    check('mcp look: the shot name and the photo inline', len(c) == 2 and c[1]['type'] == 'image'
+          and json.loads(c[0]['text'])['shot'].startswith('/shots/') and not r['result']['isError'], str(r)[:300])
+    r = rpc('tools/call', {'name': 'move', 'arguments': {'dir': 'forward', 'cm': 10}})
+    c = r.get('result', {}).get('content', [])
+    data = json.loads(c[0]['text']) if c else {}
+    check('mcp move cm=10: answer with the distance, photo inline', abs(data.get('cm', 0) - 10) < 2
+          and [x['type'] for x in c] == ['text', 'text', 'image'], str(r)[:300])
+    r = rpc('tools/call', {'name': 'drive', 'arguments': {'s': 1.2}})
+    c = r.get('result', {}).get('content', [])
+    check('mcp drive: all photos inline', sum(x['type'] == 'image' for x in c) == 3, [x['type'] for x in c])
+    r = rpc('tools/call', {'name': 'turn', 'arguments': {'dir': 'up', 'deg': 5}})
+    check('mcp turn with a bad direction: isError with the message', r.get('result', {}).get('isError') is True
+          and 'left or right' in r['result']['content'][0]['text'], r)
+    r = rpc('tools/call', {'name': 'status', 'arguments': {}})
+    data = json.loads(r['result']['content'][0]['text'])
+    check('mcp status: battery, heading, position', data.get('battery_v') == 7.62 and 'pose' in data, data)
+    check('mcp unknown method / tool', rpc('resources/list').get('error', {}).get('code') == -32601
+          and rpc('tools/call', {'name': 'fly'}).get('error', {}).get('code') == -32602)
+    check('mcp GET: 405', requests.get(API + '/mcp', timeout=5).status_code == 405)
     # a brownout: the camera board restarts, car link and camera come back after a few seconds
     fake.kill()
     fake.wait()

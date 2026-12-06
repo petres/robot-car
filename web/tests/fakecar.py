@@ -5,16 +5,25 @@ Prints one line per event: <t> <kind> <detail>
 The camera follows /control?var=framesize (frames of that size, as JPEG headers say).
 Answers N:131 (settings) with fixed values; {"N":999} makes it say {ready} (UNO restarted).
 The car reports a heading that follows its N:120 turns, and bumps into something ({blocked})
-0.2 s after a drive command with speed 77.
+0.2 s after a drive command with speed 77. While it drives, the camera's picture changes (a bar
+moving across), except at speed 78: then it is stuck against a wall and the picture stays the same.
+Standing still, the camera shows a small room: a chequered target 20 cm wide at x 60, y 200 cm (y along
+heading 0, x to its right), seen from where the car is. The car moves by a speed model (soft start 1 PWM
+step per 4 ms, v = 0.3 cm/s * (pwm - 40)) and logs "world <x> <y> <heading>" after each stop.
 """
+import io
 import json
+import math
 import os
+import random
 import socket
 import struct
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from PIL import Image, ImageDraw
 
 T0 = time.monotonic()
 args = sys.argv[1:]
@@ -29,6 +38,7 @@ def log(kind, detail=''):
 
 
 def handle_car(conn):
+    global driving
     log('car-connected')
     if BLACKHOLE:
         time.sleep(3600)
@@ -38,9 +48,11 @@ def handle_car(conn):
     hb_ok, hb_missed, last_hb = False, 0, time.monotonic()
     pending_reply = ''
     turns = []  # (due, tag, degrees, sign, start) of N:120 turns: answered when done or (angle so far) ended by a new command
-    heading = 0
+    heading = world['heading']
     bump_at = None
+    motion = {'dir': 0, 'target': 0, 'pwm': 0.0, 't': time.monotonic()}
     while True:
+        step_world(motion, heading)
         try:
             data = conn.recv(1024)
             if not data:
@@ -68,8 +80,17 @@ def handle_car(conn):
                                 part = min(deg - 1, int((time.monotonic() - start) * 200))
                                 pending_reply += '{%s_%d}' % (tag, part)
                                 heading = (heading + sign * part) % 360
+                                world['heading'] = heading
                             turns.clear()
                             bump_at = None
+                        if cmd.get('N') in (100, 120) or (cmd.get('N') == 102 and (cmd.get('D1') == 9 or not cmd.get('D2'))):
+                            if driving:
+                                log('world', '%.1f %.1f %d' % (world['x'], world['y'], heading))
+                            driving = 0
+                            motion.update(target=0, pwm=0.0)
+                        elif cmd.get('N') == 102:
+                            driving = cmd.get('D2', 0)
+                            motion.update(dir=cmd.get('D1'), target=driving)
                         if cmd.get('N') == 102 and cmd.get('D2') == 77:
                             bump_at = time.monotonic() + 0.2
                         if cmd.get('N') == 120:  # turn: ~200 deg/s, ends 1 degree short
@@ -81,7 +102,14 @@ def handle_car(conn):
                         elif cmd.get('N') == 23:
                             pending_reply += '{%s_false}' % h
                         elif cmd.get('N') == 131:  # settings readout
-                            pending_reply += '{%s_580,-1,0,20,10,12,500,0,0,1,40}' % h
+                            pending_reply += '{%s_580,-1,0,20,10,12,500,0,0,1,40,0,10}' % h
+                        elif (cmd.get('N') == 132 and cmd.get('D1') not in (0, 1, 2)) or (
+                                cmd.get('N') == 133 and not 1 <= cmd.get('D1', 0) <= 255):
+                            pending_reply += '{%s_bad}' % h
+                        elif cmd.get('N') == 998:  # test hook: the car is put back to the start
+                            world.update(x=0.0, y=0.0, heading=0)
+                            heading = 0
+                            pending_reply += '{ok}'
                         elif cmd.get('N') == 999:  # test hook: the UNO restarts
                             pending_reply += '{ready}'
                         else:
@@ -93,6 +121,8 @@ def handle_car(conn):
             turns.remove(t)
             pending_reply += '{%s_%d}' % (t[1], t[2] - 1)
             heading = (heading + t[3] * (t[2] - 1)) % 360
+            world['heading'] = heading
+            log('world', '%.1f %.1f %d' % (world['x'], world['y'], heading))
         if bump_at is not None and bump_at <= time.monotonic():
             bump_at = None
             log('bump')
@@ -111,6 +141,7 @@ def handle_car(conn):
             conn.sendall(pending_reply.encode())
             pending_reply = ''
     log('car-stop', '{"N":100}')
+    driving = 0
     conn.close()
 
 
@@ -131,6 +162,84 @@ with open(FRAME_PATH, 'rb') as f:
     REAL = f.read()
 SIZES = {6: (320, 240), 10: (640, 480), 11: (800, 600), 15: (1600, 1200)}
 framesize = 11
+driving = 0  # speed of the last drive command, 0: standing
+world = {'x': 0.0, 'y': 0.0, 'heading': 0}
+TARGET = (60.0, 200.0, 20.0, 30.0)  # x, y, width, height in cm
+FOCAL = 400 / math.tan(math.radians(30))  # 60 degrees across, 800 px
+K, P0 = 0.3, 40  # cm/s per PWM step above P0
+
+
+def step_world(motion, heading):
+    """Move the fake car: soft start like the UNO, v = K * (pwm - P0); stuck at speed 78."""
+    now = time.monotonic()
+    dt, motion['t'] = now - motion['t'], now
+    if motion['target'] <= 0:
+        return
+    motion['pwm'] = min(motion['target'], motion['pwm'] + dt / 0.004)
+    v = K * max(0.0, motion['pwm'] - P0)
+    if motion['target'] == 78 or motion['dir'] not in (1, 2, 5, 6, 7, 8):
+        return
+    if motion['dir'] in (5, 6, 7, 8):  # curves: one side at half speed
+        v = K * max(0.0, motion['pwm'] * 0.75 - P0)
+    sign = -1 if motion['dir'] in (2, 6, 8) else 1
+    world['x'] += sign * v * dt * math.sin(math.radians(heading))
+    world['y'] += sign * v * dt * math.cos(math.radians(heading))
+
+
+BACKGROUND = Image.new('RGB', (800, 600), (70, 70, 70))
+_draw = ImageDraw.Draw(BACKGROUND)
+_rnd = random.Random(3)
+for _ in range(90):
+    _x, _y, _c = _rnd.randrange(800), _rnd.randrange(600), _rnd.randrange(40, 180)
+    _draw.rectangle([_x, _y, _x + _rnd.randrange(10, 50), _y + _rnd.randrange(10, 50)], fill=(_c, _c, _c))
+_scene_cache = {}
+
+
+def scene_box():
+    """Where the target is in the picture (x1, y1, x2, y2), or None if out of view."""
+    tx, ty, tw, th = TARGET
+    dx, dy = tx - world['x'], ty - world['y']
+    d = math.hypot(dx, dy)
+    rel = (math.degrees(math.atan2(dx, dy)) - world['heading'] + 180) % 360 - 180
+    if abs(rel) > 40 or d < 5:
+        return None
+    cx = 400 + FOCAL * math.tan(math.radians(rel))
+    w = tw * FOCAL / d
+    return (cx - w / 2, 300 - FOCAL * (th - 2) / d, cx + w / 2, 300 + FOCAL * 2 / d)
+
+
+def scene_frame():
+    box = scene_box()
+    key = None if box is None else tuple(round(v) for v in box)
+    if key not in _scene_cache:
+        img = BACKGROUND.copy()
+        if box is not None:
+            d = ImageDraw.Draw(img)
+            x1, y1, x2, y2 = box
+            d.rectangle([x1, y1, x2, y2], fill=(220, 40, 40))
+            for i in range(4):
+                for j in range(6):
+                    if (i + j) % 2:
+                        d.rectangle([x1 + i * (x2 - x1) / 4, y1 + j * (y2 - y1) / 6, x1 + (i + 1) * (x2 - x1) / 4,
+                                     y1 + (j + 1) * (y2 - y1) / 6], fill=(20, 20, 160))
+        out = io.BytesIO()
+        img.save(out, 'JPEG', quality=80)
+        _scene_cache.clear()
+        _scene_cache[key] = out.getvalue()
+    return _scene_cache[key]
+
+
+def bar_frame(i):
+    """800x600 JPEG with a white bar at a place that moves with i: what a driving car sees."""
+    img = Image.new('RGB', (800, 600), (40, 40, 40))
+    x = (i * 70) % 800
+    ImageDraw.Draw(img).rectangle([x, 100, x + 120, 500], fill=(230, 230, 230))
+    out = io.BytesIO()
+    img.save(out, 'JPEG', quality=70)
+    return out.getvalue()
+
+
+MOVING = [bar_frame(i) for i in range(12)]
 
 
 def sized_frame(width, height):
@@ -167,7 +276,16 @@ class Cam(BaseHTTPRequestHandler):
         n = 0
         try:
             while True:
-                frame = (TRICKY if n % 2 else REAL) if framesize == 11 else sized_frame(*SIZES[framesize])
+                if framesize != 11:
+                    frame = sized_frame(*SIZES[framesize])
+                elif n % 4 == 1:
+                    frame = TRICKY
+                elif driving and driving != 78:
+                    frame = MOVING[n % len(MOVING)]
+                elif driving:
+                    frame = REAL
+                else:
+                    frame = scene_frame()
                 self.wfile.write(b'Content-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n' % len(frame))
                 self.wfile.write(frame)
                 self.wfile.write(b'\r\n--' + BOUNDARY + b'\r\n')

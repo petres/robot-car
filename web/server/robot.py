@@ -67,7 +67,30 @@ def moving_after(cmd):
 
 
 UNO_KEYS = {'gyro_gain', 'gyro_sign', 'gyro_range', 'gyro_rest', 'straight_kp', 'straight_ki',
-            'push_deg', 'push_ms', 'impact_g'}
+            'push_deg', 'push_ms', 'impact_g', 'led', 'led_brightness'}
+LED_MODES = {'off': 0, 'status': 1}  # N:132 D1; 2: fixed colour D2 = 0xRRGGBB
+
+
+def led_command(value):
+    """N:132 for "off", "status" or a colour "#rrggbb" / "rrggbb". Raises ValueError."""
+    text = str(value).strip().lower()
+    if text in LED_MODES:
+        return {'N': 132, 'D1': LED_MODES[text]}
+    colour = text.removeprefix('#')
+    if len(colour) == 6 and all(c in '0123456789abcdef' for c in colour):
+        return {'N': 132, 'D1': 2, 'D2': int(colour, 16)}
+    raise ValueError(f'LED must be off, status or a colour like #ff8000, got {value!r}')
+
+
+def led_brightness_command(value):
+    """N:133 for an LED brightness 1..255 (the UNO starts with 10). Raises ValueError."""
+    try:
+        level = int(value)
+    except (TypeError, ValueError):
+        level = 0
+    if not 1 <= level <= 255:
+        raise ValueError(f'LED brightness must be 1 to 255, got {value!r}')
+    return {'N': 133, 'D1': level}
 
 
 def uno_settings(uno):
@@ -75,7 +98,7 @@ def uno_settings(uno):
 
     gyro_gain (N:126, x100, EEPROM), gyro_sign 1/-1/0 = learn (N:129, EEPROM), gyro_range 0..3 (N:124),
     straight_kp / straight_ki (N:130, x10), push_deg / push_ms (N:128), impact_g (N:121, x10; 0 off),
-    gyro_rest (N:125, raw reading / 100 at rest; last: it blocks the UNO for ~0.7 s and needs the car
+    led off / status / #rrggbb (N:132; the UNO starts with it off), led_brightness 1..255 (N:133, 10), gyro_rest (N:125, raw reading / 100 at rest; last: it blocks the UNO for ~0.7 s and needs the car
     standing still). Unknown keys raise ValueError, so a typo does not go unnoticed.
     """
     uno = uno or {}
@@ -99,13 +122,17 @@ def uno_settings(uno):
         commands.append(('push', {'N': 128, 'D1': int(uno.get('push_deg', 10)), 'D2': int(uno.get('push_ms', 400))}))
     if 'impact_g' in uno:
         commands.append(('impact', {'N': 121, 'D1': round(float(uno['impact_g']) * 10)}))
+    if 'led' in uno:
+        commands.append(('led', led_command(uno['led'])))
+    if 'led_brightness' in uno:
+        commands.append(('led_brightness', led_brightness_command(uno['led_brightness'])))
     if 'gyro_rest' in uno:
         commands.append(('gyro_rest', {'N': 125, 'D1': int(uno['gyro_rest'])}))
     return commands
 
 
 SETTINGS_FIELDS = ('gyro_gain', 'gyro_sign', 'gyro_learning', 'straight_kp', 'straight_ki', 'push_deg', 'push_ms',
-                   'impact_g', 'gyro_rest', 'gyro_range', 'turn_coast_ms')
+                   'impact_g', 'gyro_rest', 'gyro_range', 'turn_coast_ms', 'led', 'led_brightness')  # led*: since 2026-12-06
 SETTINGS_SCALE = {'gyro_gain': 100, 'straight_kp': 10, 'straight_ki': 10, 'impact_g': 10}
 
 
@@ -115,12 +142,14 @@ def parse_settings(value):
         numbers = [int(v) for v in value.split(',')]
     except (AttributeError, ValueError):
         return None
-    if len(numbers) != len(SETTINGS_FIELDS):
+    if len(numbers) not in (len(SETTINGS_FIELDS) - 2, len(SETTINGS_FIELDS)):  # older firmware: no led fields
         return None
     out = {}
     for name, n in zip(SETTINGS_FIELDS, numbers):
         out[name] = n / SETTINGS_SCALE[name] if name in SETTINGS_SCALE else n
     out['gyro_learning'] = bool(out['gyro_learning'])
+    if 'led' in out:
+        out['led'] = {0: 'off', 1: 'status', 2: 'colour'}.get(out['led'], out['led'])
     return out
 
 

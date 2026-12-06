@@ -32,6 +32,9 @@ pixi run front                      # frontend on :8000, proxies /api to :8888
 | `stream.controls` | more camera settings sent after connecting, e.g. `{"gainceiling": 4, "aec2": 1}` for dark rooms (names as in the ESP32's `/control`: `gainceiling` 0..6, `aec2` night exposure, `ae_level` -2..2, `brightness` -2..2, `quality`, `framesize`) |
 | `servo` | the car has a camera servo: servo buttons and keys on the page, `/look` in the simple API (false) |
 | `deadman_ms` | stop the car when the browser that drives it has not pinged for this long (1000) |
+| `stuck_change` | `/move` and `/drive` stop with `stuck: true` when the car drives but its picture changes less than this in 1 s (mean grey-level difference of 40×30 thumbnails, 0..255; default 2, 0: off) |
+| `distance` | distance calibration: `{"battery_v": 7.8, "measured": [[speed, ms, cm], ...]}`, moves measured with a tape measure (see below). Enables `cm=`, `/goto`, `/home`, positions (`pose`); without it these are off |
+| `car` | the car's size and camera geometry for agents, listed at the end of the API docs (`/`) and at `/car` (all optional): `length_cm`, `width_cm`, `height_cm`, `camera_height_cm`, `camera_position` (text, e.g. "front centre"), `camera_fov_deg` (horizontal field of view, 60) |
 | `line_sensor` | the car's line sensor is connected: line readout on the detail page (true) |
 | `uno` | per-car settings for the UNO, sent after connecting and again when the UNO restarts (`{ready}`), one at a time, each waiting for its answer; read back with `N:131`, shown in `/status` as `uno_settings` and on the detail page. Keys (all optional, unknown keys are an error): |
 | `uno.gyro_gain` | gyro gain for a chip that reads too little (car 2: 5.8), `N:126`, also kept in EEPROM |
@@ -39,6 +42,8 @@ pixi run front                      # frontend on :8000, proxies /api to :8888
 | `uno.straight_kp`, `uno.straight_ki` | straight hold: PWM steps per degree off course (2) and per degree-second (0: off), `N:130` |
 | `uno.push_deg`, `uno.push_ms` | push stop: this far off course driving straight for this long (10, 400; deg 0: off), `N:128` |
 | `uno.impact_g` | impact stop on a jolt of this many g (0: off, the default), `N:121` |
+| `uno.led` | the UNO's RGB LED: `off` (what the UNO starts with), `status` (breathing violet / blue standby, violet driving) or a colour `#rrggbb`, `N:132`; a low battery flashes red in every mode |
+| `uno.led_brightness` | LED brightness 1..255 for every mode and the low battery flash (the UNO starts with 10), `N:133` |
 | `uno.gyro_range` | 0..3: ±250, 500 (default), 1000, 2000 °/s, `N:124` |
 | `uno.gyro_rest` | trim the chip to read this × 100 at rest, `N:125` (sent last: blocks the UNO for ~0.7 s, the car must stand still); EEPROM |
 | `log_level`, `log_dir` | log file `robot-car.log` (rotated, 3 × 1 MB), default dir `instance/` |
@@ -94,9 +99,35 @@ stack: python, flask
 `/move?dir=…&ms=…&speed=…` (drive for a while with soft start, then stop; ends early with
 `blocked: true` when the UNO reports a bump), `/turn?dir=left&deg=90` (turn by the gyro, UNO command
 `N:120`, answers with the measured angle), `photo=1` on both (link to a sharp photo under `/shots/`),
-`/scan?n=8` (photos all around), `/stop` and, with config `servo`, `/look?angle=…`. They connect by
+`/scan?n=8` (photos all around), `/drive?s=4` (drive slowly, a photo every second on the way), `/car`
+(geometry from config `car`), `/led?mode=off|status` / `/led?color=ff8000` / `/led?brightness=10`, `/stop` and, with config `servo`, `/look?angle=…`. They connect by
 themselves and retry for 10 s (camera board restarting after a brownout); answers carry the gyro
 heading (`heading_deg`, also in `/status`). Documentation for the agent: [API.md](API.md), also served at `/` of the backend.
+
+More for agents (Pillow does the image work):
+
+- `grid=1` on any photo (`overlay.py`): degree scale along the top, pixel scales along the edges.
+- `/approach?shot=…&box=…` (`tracker.py`): template matching on 160/320 px grey pictures, stop-and-go
+  (turn towards the thing, step closer, sharp photo, find it again), a thing may reach out of the picture.
+- `cm=`, `/pose`, `/goto`, `/home` (`odometry.py`): a distance model fitted to the measured moves of config
+  `distance` (soft start 1 PWM step per 4 ms, v = k·(pwm − p0), coast; battery scales k), dead reckoning with
+  the gyro heading. Reset when the UNO restarts (`{ready}`: heading back to 0).
+- stuck detection (`stuck.py`, config `stuck_change`).
+- `/mcp` (`mcp_server.py`): the same calls as MCP tools, Streamable HTTP with plain JSON answers, written by
+  hand (no SDK); tools call the routes in-process and attach the photos as images.
+
+#### distance calibration
+
+On the floor the car will drive on, battery charged (note `battery_v` from `/api/status`): for speeds
+70, 100 and 150, drive `/api/move?dir=forward&speed=<v>&ms=1000` and `…&ms=2000` and measure how far
+the front moved (cm). Put the six results into the config, e.g.
+
+```json
+"distance": {"battery_v": 7.8, "measured": [[70, 1000, 9], [70, 2000, 19], [100, 1000, 15],
+                                           [100, 2000, 33], [150, 1000, 28], [150, 2000, 60]]}
+```
+
+and deploy. `/api/car` shows the fitted model (`p0`: the speed from which it moves, `fit_error_cm`).
 
 ### safety
 

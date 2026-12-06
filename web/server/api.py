@@ -8,6 +8,7 @@ from logging.handlers import RotatingFileHandler
 from flask import Flask, Response, jsonify, request, send_file
 
 from camera import Camera
+import mcp_server
 from robot import Robot
 import simple
 
@@ -160,5 +161,8 @@ def img():
     return send_file(io.BytesIO(camera.get_frame()), mimetype='image/jpeg', download_name='img.jpg')
 
 
-# simple API for scripts and LLM agents (/photo, /move, /stop, /look), documentation at /
-simple.register(app, robot, camera, servo=bool(config.get('servo', False)))
+# simple API for scripts and LLM agents (/photo, /move, /turn, /scan, /drive, /stop, ...), documentation at /
+simple.register(app, robot, camera, servo=bool(config.get('servo', False)), car=config.get('car'),
+                stuck_change=float(config.get('stuck_change', simple.STUCK_CHANGE)), distance=config.get('distance'))
+# the same as MCP tools (photos inline) at /mcp
+mcp_server.register(app, servo=bool(config.get('servo', False)))

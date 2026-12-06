@@ -4,20 +4,35 @@
 /move    drive in one direction for a given time, then stop (soft start, blocks until done)
 /turn    turn on the spot by an angle, measured by the car's gyro (blocks until done)
 /scan    look around: n photos, turning 360/n degrees between them
-/shots/<id>.jpg  photos taken by /move, /turn (photo=1) and /scan
-/stop    stop at once (also ends a running /move, /turn or /scan)
+/drive   drive slowly for some seconds, taking a photo every second on the way
+/car     the car's size and camera geometry (config "car"), also appended to the docs at /
+/approach  drive up to a thing marked in a photo, following it from photo to photo
+/goto, /home  drive to a position (dead reckoning; needs the distance calibration, config "distance")
+/pose    estimated position since the start (or the last reset=1)
+/shots/<id>.jpg  photos taken by /move, /turn (photo=1), /scan, /drive, /approach, /goto
+/stop    stop at once (also ends a running move)
 /look    turn the camera servo (only with config "servo": true)
+/led     the UNO's RGB LED: off (the default), status colours or a fixed colour
+grid=1 on any photo draws scales on it: degrees from straight ahead along the top, pixels along the edges.
 """
 import io
 import itertools
 import json
+import math
 from collections import OrderedDict
+from contextlib import contextmanager
 import logging
 import os
 import threading
 import time
 
 from flask import Response, jsonify, request, send_file
+
+import overlay
+from odometry import CURVE_FACTOR, DistanceModel, Pose
+from robot import led_brightness_command, led_command
+from stuck import EVERY_S, WINDOW_S, StuckWatch
+from tracker import Tracker
 
 logger = logging.getLogger('api')
 
@@ -54,6 +69,24 @@ MAX_SHOTS = 40            # photos kept for /shots
 DEFAULT_SCAN, MIN_SCAN, MAX_SCAN = 8, 2, 12
 # photo resolutions (res=...) -> camera frame size (camera.FRAMESIZES); None: the stream's own (800x600)
 RESOLUTIONS = {'low': 10, 'medium': None, 'high': 15}  # 640x480, 800x600, 1600x1200
+DRIVES = tuple(d for d in DIRECTIONS if d not in SPINS)  # /drive: straight and curves; turning is /turn's job
+DEFAULT_DRIVE_S, MIN_DRIVE_S, MAX_DRIVE_S = 4.0, 0.5, 10.0
+DEFAULT_DRIVE_SPEED = 80
+DEFAULT_EVERY, MIN_EVERY, MAX_EVERY = 1.0, 0.5, 5.0
+DEFAULT_FOV_DEG = 60      # horizontal field of view of the ELEGOO camera (estimated: turning by it centres things)
+PHOTO_WIDTHS = (640, 800, 1600)  # res=low, medium, high
+STUCK_CHANGE = 2.0        # driving, but the picture changed less than this in 1 s (stuck.change): stuck
+FRAMESIZE_FOR_WIDTH = {640: 10, 800: None, 1600: 15}  # photo width -> res (for /approach: the marked photo's)
+CM_SPEED_SHORT, CM_SPEED = 80, 100   # /move?cm=: default speed below / from CM_SHORT
+CM_SHORT = 15
+MAX_LEG_MS = 10000        # /goto: longest drive in one go
+GOTO_DONE_CM = 5          # /goto: this close counts as there
+GOTO_TURN_MIN_DEG = 3     # /goto: smaller heading errors are not worth a turn
+MAX_GOTO_LEGS = 4
+DEFAULT_APPROACH_WIDTH = 0.35   # /approach: stop when the thing is this share of the photo wide
+MAX_APPROACH_STEPS, MAX_APPROACH_S = 25, 90
+APPROACH_TURN_MIN_DEG = 4       # /approach: turn towards the thing when it is this far off centre
+DEFAULT_APPROACH_SPEED = 80
 
 
 class Failed(Exception):
@@ -74,6 +107,68 @@ def int_arg(name, default, low, high):
     return max(low, min(high, value))
 
 
+def float_arg(name, default, low, high):
+    raw = request.args.get(name)
+    if raw is None or raw == '':
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        raise Failed(f'{name} must be a number, got {raw!r}')
+    if not math.isfinite(value):
+        raise Failed(f'{name} must be a number, got {raw!r}')
+    return max(low, min(high, value))
+
+
+def car_geometry(car):
+    """The config's "car" (sizes in cm, camera field of view in degrees) with the defaults filled in."""
+    geometry = dict(car or {})
+    geometry.setdefault('camera_fov_deg', DEFAULT_FOV_DEG)
+    return geometry
+
+
+def car_section(car, model=None):
+    """Markdown appended to API.md at /: this car's size, what follows from it for steering, and the
+    distance calibration."""
+    g = car_geometry(car)
+    fov = float(g['camera_fov_deg'])
+    half = math.tan(math.radians(fov / 2))
+    lines = ['', '## This car', '',
+             'From the server\'s config (`car`); `GET /car` gives the same values as JSON.', '']
+    length, width = g.get('length_cm'), g.get('width_cm')
+    if length and width:
+        lines.append(f'- Size: {length:g} cm long, {width:g} cm wide. A gap narrower than about {width + 4:g} cm '
+                     'is too narrow to drive through.')
+    if g.get('height_cm'):
+        lines.append(f'- Height: {g["height_cm"]:g} cm. It gets under furniture only with at least '
+                     f'{g["height_cm"] + 1:g} cm free below; the camera does not see the car\'s top, so check the '
+                     'clearance before driving under something.')
+    where = g.get('camera_position')
+    height = g.get('camera_height_cm')
+    vertical = math.degrees(2 * math.atan(half * 3 / 4))  # the photos are 4:3
+    camera = f'- Camera: {where + ", " if where else ""}' + (f'{height:g} cm above the floor, ' if height else '')
+    lines.append(camera + f'looking straight ahead; it sees about {fov:g}° across and {vertical:.0f}° up and down.')
+    lines.append(f'- To face something at pixel column x of a photo w pixels wide, turn about '
+                 f'(x / w − 0.5) × {fov:g} degrees: right if positive, left if negative.')
+    focal = ', '.join(f'{round(w / 2 / half)} at {w} px' for w in PHOTO_WIDTHS)
+    lines.append(f'- Distance from size: a thing W cm wide that is p pixels wide in the photo is about W × F / p cm '
+                 f'away, with F = {focal} photo width. Example: a 6.5 cm wheel 70 px wide in an 800 px photo is about '
+                 f'{6.5 * 400 / half / 70:.0f} cm away.')
+    if height:
+        lines.append(f'- The floor shows from about {height / (half * 3 / 4):.0f} cm in front of the camera; anything '
+                     'nearer is below the picture. The horizon (eye level of the camera) is near the middle row: '
+                     'the farther away a thing stands, the closer its foot is to that row.')
+    if model is None:
+        lines.append('- Distance: **not calibrated** (no config `distance`): `cm=`, `/goto`, `/home` and positions '
+                     '(`pose`) are not available; judge distances from the photos.')
+    else:
+        speeds = ', '.join(f'{model.cm_per_s(v):.0f} cm/s at speed {v}' for v in (70, 100, 150) if v > model.p0)
+        lines.append(f'- Distance: calibrated from {len(model.points)} measured moves (fit within about '
+                     f'{model.error_cm:.0f} cm): {speeds} once up to speed; below speed {model.p0} the car does not '
+                     f'move. Estimates get worse on another floor and with a weaker battery.')
+    return '\n'.join(lines) + '\n'
+
+
 def resolution():
     """Camera frame size for the request's res= (default medium: the stream's own, no switching)."""
     res = request.args.get('res', 'medium').strip().lower() or 'medium'
@@ -82,18 +177,43 @@ def resolution():
     return RESOLUTIONS[res]
 
 
-def flag(name):
-    return request.args.get(name, '').strip().lower() in ('1', 'true', 'yes', 'on')
+def flag(name, default=False):
+    raw = request.args.get(name, '').strip().lower()
+    return default if raw == '' else raw in ('1', 'true', 'yes', 'on')
 
 
-def register(app, robot, camera, servo=False):
+def box_arg(name='box'):
+    """x1,y1,x2,y2 in pixels."""
+    raw = request.args.get(name, '')
+    try:
+        values = [float(v) for v in raw.replace(' ', '').split(',')]
+    except ValueError:
+        values = []
+    if len(values) != 4 or not all(math.isfinite(v) for v in values):
+        raise Failed(f'{name} must be x1,y1,x2,y2 in pixels of the photo, got {raw!r}')
+    x1, y1, x2, y2 = values
+    return min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)
+
+
+def angle_diff(target, current):
+    """Signed degrees from current to target heading, -180..180 (positive: turn right)."""
+    return (target - current + 180) % 360 - 180
+
+
+def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANGE, distance=None):
+    """distance: the config's "distance" section (measured moves), see odometry.py."""
     move_lock = threading.Lock()
     interrupt = threading.Event()
     seq = itertools.count(1)
     turn_ids = itertools.count(1)
-    shots = OrderedDict()  # id -> JPEG
+    led_ids = itertools.count(1)
+    shots = OrderedDict()  # id -> {'jpeg': served, 'raw': camera frame, 'still': taken at rest, 'stopped_at': ...}
     shot_ids = itertools.count(1)
     shots_lock = threading.Lock()
+    fov = float(car_geometry(car)['camera_fov_deg'])
+    model = DistanceModel.from_config(distance)
+    pose = Pose()
+    pose_state = {'restarts': robot.uno_restarts, 'note': None}
 
     def send(command):
         robot.send(json.dumps(command, separators=(',', ':')), client=CLIENT, seq=next(seq))
@@ -156,10 +276,23 @@ def register(app, robot, camera, servo=False):
             logger.info('simple api: camera stopped sending pictures, reconnecting')
         raise Failed('camera stopped sending pictures', 503)
 
-    def store(frame):
+    def drawn(frame, grid, box=None):
+        if not grid and box is None:
+            return frame
+        try:
+            return overlay.annotate(frame, fov, grid=grid, box=box)
+        except Exception as e:  # not a decodable JPEG: the plain frame
+            logger.warning('simple api: could not draw on the photo: %s', e)
+            return frame
+
+    def store(frame, still=True, grid=False, box=None, jpeg=None):
+        """Keep a photo for /shots; returns its URL. still: taken at rest (usable for /approach).
+        jpeg: the version to serve, if already drawn."""
+        entry = {'jpeg': jpeg if jpeg is not None else drawn(frame, grid, box), 'raw': frame, 'still': still and not robot.is_moving(),
+                 'stopped_at': robot.stopped_at}
         with shots_lock:
             shot_id = next(shot_ids)
-            shots[shot_id] = frame
+            shots[shot_id] = entry
             while len(shots) > MAX_SHOTS:
                 shots.popitem(last=False)
         return f'{request.script_root}/shots/{shot_id}.jpg'
@@ -189,12 +322,53 @@ def register(app, robot, camera, servo=False):
         except Exception:
             return None
 
-    def after_move(result, photo, framesize=None):
-        """Heading (and a sharp photo) once the car stands still."""
+    @contextmanager
+    def holding(framesize):
+        """Keep the camera at this frame size (None: the stream's own) for several photos: one switch."""
+        try:
+            hold = camera.framesize(framesize or camera.stream_framesize)
+            hold.__enter__()
+        except ConnectionError as e:
+            raise Failed(f'camera did not switch the resolution: {e}', 503)
+        try:
+            yield
+        finally:
+            hold.__exit__(None, None, None)
+
+    # -- position -----------------------------------------------------------
+
+    def check_pose():
+        """A restarted UNO starts its heading at 0 again: the position starts again too."""
+        if robot.uno_restarts != pose_state['restarts']:
+            pose_state['restarts'] = robot.uno_restarts
+            pose.reset(0)
+            pose_state['note'] = 'position reset: the car restarted (heading back to 0)'
+            logger.info('simple api: %s', pose_state['note'])
+
+    def pose_info():
+        if model is None:
+            return None
+        check_pose()
+        info = pose.as_dict()
+        if pose_state['note']:
+            info['note'] = pose_state['note']
+        return info
+
+    def after_move(result, photo, framesize=None, grid=False):
+        """Heading, position (and a sharp photo) once the car stands still."""
         if photo:
-            result['photo'] = store(settled_frame(framesize))
+            result['photo'] = store(settled_frame(framesize), grid=grid)
         result['heading_deg'] = heading()
+        if model is not None:
+            result['pose'] = pose_info()
         return result
+
+    def require_model(what):
+        if model is None:
+            raise Failed(f'{what} needs the distance calibration (config "distance", see the README); judge '
+                         'distances from the photos instead', 400)
+
+    # -- driving --------------------------------------------------------------
 
     @app.errorhandler(Failed)
     def failed(e):
@@ -203,28 +377,39 @@ def register(app, robot, camera, servo=False):
     @app.route('/')
     def docs():
         with open(DOC_PATH, encoding='utf-8') as f:
-            return Response(f.read(), mimetype='text/markdown')
+            return Response(f.read() + car_section(car, model), mimetype='text/markdown')
+
+    @app.route('/car')
+    def car_info():
+        info = {'valid': True, **car_geometry(car)}
+        info['distance'] = model.describe() if model else None
+        return jsonify(info)
 
     @app.route('/photo')
     def photo():
-        response = send_file(io.BytesIO(settled_frame(resolution())), mimetype='image/jpeg', download_name='photo.jpg')
+        raw = settled_frame(resolution())
+        frame = drawn(raw, flag('grid'))
+        url = store(raw, jpeg=frame)  # kept too, so /approach can refer to it
+        response = send_file(io.BytesIO(frame), mimetype='image/jpeg', download_name='photo.jpg')
         response.headers['Cache-Control'] = 'no-store'
+        response.headers['X-Shot'] = url
         return response
 
     @app.route('/shots/<int:shot_id>.jpg')
     def shot(shot_id):
         with shots_lock:
-            frame = shots.get(shot_id)
-        if frame is None:
+            entry = shots.get(shot_id)
+        if entry is None:
             raise Failed(f'no photo {shot_id} (only the last {MAX_SHOTS} are kept)', 404)
-        return send_file(io.BytesIO(frame), mimetype='image/jpeg', download_name=f'{shot_id}.jpg')
+        return send_file(io.BytesIO(entry['jpeg']), mimetype='image/jpeg', download_name=f'{shot_id}.jpg')
 
-    def drive_for(direction, ms, target):
-        """Soft start, hold, stop. Returns (interrupted, blocked)."""
+    def drive_for(direction, ms, target, on_tick=None, watch=None):
+        """Soft start, hold, stop; on_tick(now) is called about every TICK while driving, watch (StuckWatch)
+        gets the camera's frames. Returns (interrupted, blocked, stuck)."""
         since = time.time()
         end = time.monotonic() + ms / 1000
         current = 0
-        blocked = False
+        blocked = stuck = False
         try:
             while target > 0:
                 now = time.monotonic()
@@ -233,40 +418,97 @@ def register(app, robot, camera, servo=False):
                 if blocked_since(since):
                     blocked = True
                     break
+                if watch is not None and camera.is_streaming() and watch.feed(now, camera.get_frame()):
+                    logger.info('simple api: stuck, the picture changed by only %.1f in 1 s', watch.last_change)
+                    stuck = True
+                    break
                 if current < target:
                     current = min(target, current + RAMP_STEP)
                     send({'N': 102, 'D1': DIRECTIONS[direction], 'D2': current})
                 else:
                     robot.ping(CLIENT)  # keeps the dead-man switch from stopping the move
-                interrupt.wait(min(TICK, end - now))
+                if on_tick is not None:
+                    on_tick(now)
+                interrupt.wait(max(0, min(TICK, end - time.monotonic())))
         except ConnectionError as e:
             raise lost(e)
         finally:
             stop_driving()
-        return interrupt.is_set(), blocked or blocked_since(since)
+        return interrupt.is_set(), blocked or blocked_since(since), stuck
+
+    def stuck_watch(direction):
+        """Watch the picture while driving (not when turning on the spot: the picture always changes then)."""
+        return None if direction in SPINS else StuckWatch(stuck_change, time.monotonic())
+
+    def motor_speed(direction, speed):
+        """What the motors get: turning on the spot at SPIN_FACTOR of the speed."""
+        return max(1, round(speed * SPIN_FACTOR)) if direction in SPINS else speed
+
+    def tracked_drive(direction, ms, target, on_tick=None, watch=None):
+        """drive_for, and the estimated distance added to the position. Returns
+        (interrupted, blocked, stuck, cm driven or None without calibration)."""
+        check_pose()
+        before = heading()  # asked now: the last report may be from before a turn
+        start = time.monotonic()
+        interrupted, blocked, stuck = drive_for(direction, ms, target, on_tick, watch)
+        if model is None or direction in SPINS:
+            return interrupted, blocked, stuck, None
+        driven = (time.monotonic() - start) * 1000
+        if stuck:  # the picture stopped changing about a window before it said so
+            driven = max(0.0, driven - (WINDOW_S + EVERY_S) * 1000)
+        speed = target if direction in ('forward', 'backward') else target * CURVE_FACTOR
+        cm = model.cm(speed, driven, robot.battery_voltage())
+        if direction.startswith('backward'):
+            cm = -cm
+        pose.add(cm, before, heading(), sure=not (stuck or blocked))
+        return interrupted, blocked, stuck, round(cm, 1)
+
+    def ms_for_cm(cm, direction, speed):
+        effective = speed if direction in ('forward', 'backward') else speed * CURVE_FACTOR
+        ms = model.ms_for(abs(cm), effective, robot.battery_voltage())
+        if ms is None:
+            raise Failed(f'speed {speed} is too slow to move the car (it moves from about speed {model.p0 + 1})')
+        return ms
+
+    def taking():
+        if not move_lock.acquire(blocking=False):
+            raise Failed('another move is running; /stop ends it', 409)
 
     @app.route('/move', methods=['GET', 'POST'])
     def move():
         direction = request.args.get('dir', '')
         if direction not in DIRECTIONS:
             raise Failed(f'dir must be one of {", ".join(DIRECTIONS)}, got {direction!r}')
-        ms = int_arg('ms', DEFAULT_MS, MIN_MS, MAX_MS)
-        speed = int_arg('speed', DEFAULT_SPEED, 0, MAX_SPEED)
+        cm = float_arg('cm', None, 0.5, 1000)
+        if cm is not None:
+            require_model('cm=')
+            if direction in SPINS:
+                raise Failed('cm= is for driving; turn with /turn')
+            speed = int_arg('speed', CM_SPEED_SHORT if cm < CM_SHORT else CM_SPEED, 0, MAX_SPEED)
+            ms = ms_for_cm(cm, direction, speed)
+            if ms > MAX_MS:
+                raise Failed(f'{cm:g} cm is too far for one /move at speed {speed} (it takes {ms} ms, at most '
+                             f'{MAX_MS}); use /goto or /drive, or a higher speed')
+        else:
+            ms = int_arg('ms', DEFAULT_MS, MIN_MS, MAX_MS)
+            speed = int_arg('speed', DEFAULT_SPEED, 0, MAX_SPEED)
         framesize = resolution()
-        target = round(speed * SPIN_FACTOR) if direction in SPINS else speed
-        if not move_lock.acquire(blocking=False):
-            raise Failed('another move is running; /stop ends it', 409)
+        target = motor_speed(direction, speed)
+        taking()
         try:
             ensure_robot()
             interrupt.clear()
             logger.info('simple api: move %s %d ms speed %d', direction, ms, target)
             start = time.monotonic()
-            interrupted, blocked = drive_for(direction, ms, target)
+            watch = stuck_watch(direction)
+            interrupted, blocked, stuck, driven = tracked_drive(direction, ms, target, watch=watch)
             result = {'valid': True, 'dir': direction, 'ms': round((time.monotonic() - start) * 1000),
-                      'speed': target, 'interrupted': interrupted, 'blocked': blocked}
+                      'speed': target, 'interrupted': interrupted, 'blocked': blocked, 'stuck': stuck}
+            if driven is not None:
+                result['cm'] = driven
             if blocked:
                 logger.info('simple api: move blocked')
-            return jsonify(after_move(result, flag('photo'), framesize))
+            return jsonify(after_move(result, flag('photo'), framesize, flag('grid')))
         finally:
             move_lock.release()
 
@@ -307,6 +549,13 @@ def register(app, robot, camera, servo=False):
         except ValueError:
             raise Failed(f'unexpected answer from the car: {answer!r}', 502)
 
+    def turn_towards(delta, motor):
+        """Turn by a signed angle (positive: right). Returns turn_by's answer, or (0, False, False) if tiny."""
+        deg = min(MAX_TURN_DEG, round(abs(delta)))
+        if deg < 1:
+            return 0, False, False
+        return turn_by('right' if delta > 0 else 'left', deg, motor)
+
     @app.route('/turn', methods=['GET', 'POST'])
     def turn():
         direction = request.args.get('dir', '')
@@ -316,8 +565,7 @@ def register(app, robot, camera, servo=False):
         speed = int_arg('speed', DEFAULT_TURN_SPEED, 0, MAX_SPEED)
         framesize = resolution()
         motor = max(1, round(speed * SPIN_FACTOR))
-        if not move_lock.acquire(blocking=False):
-            raise Failed('another move is running; /stop ends it', 409)
+        taking()
         try:
             ensure_robot()
             interrupt.clear()
@@ -325,7 +573,7 @@ def register(app, robot, camera, servo=False):
             turned, interrupted, blocked = turn_by(direction, deg, motor)
             result = {'valid': True, 'dir': direction, 'deg': deg, 'turned': turned, 'speed': motor,
                       'ms': round((time.monotonic() - start) * 1000), 'interrupted': interrupted, 'blocked': blocked}
-            return jsonify(after_move(result, flag('photo'), framesize))
+            return jsonify(after_move(result, flag('photo'), framesize, flag('grid')))
         finally:
             move_lock.release()
 
@@ -334,9 +582,9 @@ def register(app, robot, camera, servo=False):
         n = int_arg('n', DEFAULT_SCAN, MIN_SCAN, MAX_SCAN)
         speed = int_arg('speed', DEFAULT_TURN_SPEED, 0, MAX_SPEED)
         framesize = resolution()
+        grid = flag('grid')
         motor = max(1, round(speed * SPIN_FACTOR))
-        if not move_lock.acquire(blocking=False):
-            raise Failed('another move is running; /stop ends it', 409)
+        taking()
         photos = []
         try:
             ensure_robot()
@@ -344,14 +592,10 @@ def register(app, robot, camera, servo=False):
             logger.info('simple api: scan %d photos', n)
             start = time.monotonic()
             total, blocked = 0, False
-            try:
-                hold = camera.framesize(framesize or camera.stream_framesize)  # one switch for the whole scan
-                hold.__enter__()
-            except ConnectionError as e:
-                raise Failed(f'camera did not switch the resolution: {e}', 503)
-            try:
+            with holding(framesize):  # one switch for the whole scan
                 for i in range(n):
-                    photos.append({'turned_deg': total, 'heading_deg': None, 'url': store(settled_frame(framesize))})
+                    photos.append({'turned_deg': total, 'heading_deg': None,
+                                   'url': store(settled_frame(framesize), grid=grid)})
                     photos[-1]['heading_deg'] = heading()
                     if i == n - 1 or interrupt.is_set():
                         break
@@ -360,12 +604,256 @@ def register(app, robot, camera, servo=False):
                     total += turned or 0
                     if interrupted or blocked:
                         break
-            finally:
-                hold.__exit__(None, None, None)
             return jsonify({'valid': True, 'n': n, 'photos': photos, 'interrupted': interrupt.is_set(),
                             'blocked': blocked, 'ms': round((time.monotonic() - start) * 1000)})
         except Failed as e:
             e.data['photos'] = photos  # what it got so far
+            raise
+        finally:
+            move_lock.release()
+
+    @app.route('/drive', methods=['GET', 'POST'])
+    def drive():
+        direction = request.args.get('dir', 'forward')
+        if direction not in DRIVES:
+            raise Failed(f'dir must be one of {", ".join(DRIVES)} (use /turn to turn on the spot), got {direction!r}')
+        seconds = float_arg('s', DEFAULT_DRIVE_S, MIN_DRIVE_S, MAX_DRIVE_S)
+        every = float_arg('every', DEFAULT_EVERY, MIN_EVERY, MAX_EVERY)
+        speed = int_arg('speed', DEFAULT_DRIVE_SPEED, 0, MAX_SPEED)
+        framesize = resolution()
+        grid = flag('grid')
+        taking()
+        photos = []
+        try:
+            ensure_robot()
+            interrupt.clear()
+            logger.info('simple api: drive %s %.1f s speed %d, a photo every %.1f s', direction, seconds, speed, every)
+            with holding(framesize):
+                first = store(settled_frame(framesize), grid=grid)
+                photos.append({'t': 0.0, 'moving': False, 'heading_deg': heading(), 'url': first})
+                start = time.monotonic()
+                due = start + every
+                watch = stuck_watch(direction)
+
+                def on_tick(now):
+                    nonlocal due
+                    if now < due:
+                        return
+                    due = max(due + every, now + every / 2)  # a late photo does not bunch up the next ones
+                    if camera.is_streaming():  # the newest frame from the stream, taken while driving
+                        change = watch.last_change
+                        photos.append({'t': round(now - start, 1), 'moving': True,
+                                       'url': store(camera.get_frame(), still=False, grid=grid),
+                                       'heading_deg': robot.fresh_heading(timeout=0.25),
+                                       'change': None if change is None else round(change, 1)})
+
+                interrupted, blocked, stuck, driven = tracked_drive(direction, round(seconds * 1000), speed, on_tick,
+                                                                    watch)
+                ms = round((time.monotonic() - start) * 1000)
+                last = store(settled_frame(framesize), grid=grid)
+                photos.append({'t': round(time.monotonic() - start, 1), 'moving': False, 'heading_deg': heading(),
+                               'url': last})
+            if blocked:
+                logger.info('simple api: drive blocked')
+            result = {'valid': True, 'dir': direction, 'ms': ms, 'speed': speed, 'interrupted': interrupted,
+                      'blocked': blocked, 'stuck': stuck, 'photos': photos, 'heading_deg': photos[-1]['heading_deg']}
+            if driven is not None:
+                result['cm'] = driven
+                result['pose'] = pose_info()
+            return jsonify(result)
+        except Failed as e:
+            e.data['photos'] = photos  # what it got so far
+            raise
+        finally:
+            move_lock.release()
+
+    # -- position: /pose, /goto, /home ---------------------------------------
+
+    @app.route('/pose', methods=['GET', 'POST'])
+    def get_pose():
+        if flag('reset'):
+            pose.reset(heading())
+            pose_state['note'] = None
+            logger.info('simple api: position reset')
+        return jsonify({'valid': True, 'calibrated': model is not None, 'pose': pose_info(),
+                        'heading_deg': robot.heading()})
+
+    def go_to(x, y, final_heading, speed):
+        """Turn towards x, y and drive there (dead reckoning), then face final_heading (None: any).
+        Returns (reason, legs) with reason one of reached, blocked, stuck, interrupted, no_gyro."""
+        motor = max(1, round(DEFAULT_TURN_SPEED * SPIN_FACTOR))
+        legs = []
+        for _ in range(MAX_GOTO_LEGS):
+            check_pose()
+            distance, bearing = pose.to(x, y)
+            if distance < GOTO_DONE_CM:
+                break
+            now = heading()
+            if now is None:
+                return 'no_gyro', legs
+            delta = angle_diff(bearing, now)
+            if abs(delta) >= GOTO_TURN_MIN_DEG:
+                turned, interrupted, blocked = turn_towards(delta, motor)
+                legs.append({'turned': turned if delta > 0 else -(turned or 0)})
+                if interrupted or blocked:
+                    return ('interrupted' if interrupted else 'blocked'), legs
+            ms = min(MAX_LEG_MS, ms_for_cm(distance, 'forward', speed))
+            interrupted, blocked, stuck, driven = tracked_drive('forward', ms, speed, watch=stuck_watch('forward'))
+            legs.append({'cm': driven})
+            if interrupted or blocked or stuck:
+                return ('interrupted' if interrupted else 'blocked' if blocked else 'stuck'), legs
+        if final_heading is not None:
+            now = heading()
+            if now is not None and abs(angle_diff(final_heading, now)) >= GOTO_TURN_MIN_DEG:
+                delta = angle_diff(final_heading, now)
+                turned, interrupted, blocked = turn_towards(delta, motor)
+                legs.append({'turned': turned if delta > 0 else -(turned or 0)})
+                if interrupted or blocked:
+                    return ('interrupted' if interrupted else 'blocked'), legs
+        return 'reached', legs
+
+    def goto_answer(x, y, final_heading):
+        require_model('/goto and /home')
+        speed = int_arg('speed', CM_SPEED, 0, MAX_SPEED)
+        framesize = resolution()
+        taking()
+        try:
+            ensure_robot()
+            interrupt.clear()
+            logger.info('simple api: goto %.0f, %.0f', x, y)
+            start = time.monotonic()
+            reason, legs = go_to(x, y, final_heading, speed)
+            remaining, _ = pose.to(x, y)
+            result = {'valid': True, 'reached': reason == 'reached', 'reason': reason, 'remaining_cm': round(remaining),
+                      'legs': legs, 'ms': round((time.monotonic() - start) * 1000)}
+            if reason == 'no_gyro':
+                raise Failed('the car has no working gyro: /goto needs it', 503, **result)
+            return jsonify(after_move(result, flag('photo'), framesize, flag('grid')))
+        finally:
+            move_lock.release()
+
+    @app.route('/goto', methods=['GET', 'POST'])
+    def goto():
+        x = float_arg('x_cm', None, -10000, 10000)
+        y = float_arg('y_cm', None, -10000, 10000)
+        if x is None or y is None:
+            raise Failed('give x_cm and y_cm (cm from the start: y along heading 0, x to its right)')
+        face = float_arg('heading_deg', None, -360, 720)
+        return goto_answer(x, y, None if face is None else face % 360)
+
+    @app.route('/home', methods=['GET', 'POST'])
+    def home():
+        return goto_answer(0, 0, (pose.start_heading or 0) if flag('face') else None)
+
+    # -- /approach -------------------------------------------------------------
+
+    def shot_for_approach():
+        raw = request.args.get('shot', '')
+        digits = ''.join(c for c in raw.rsplit('/', 1)[-1] if c.isdigit())
+        if not digits:
+            raise Failed(f'shot must be the photo the box is in (its id or URL, e.g. /shots/12.jpg), got {raw!r}')
+        with shots_lock:
+            entry = shots.get(int(digits))
+        if entry is None:
+            raise Failed(f'no photo {digits} (only the last {MAX_SHOTS} are kept)', 404)
+        if not entry['still']:
+            raise Failed('that photo was taken while driving; mark the thing in a photo taken at rest', 409)
+        if entry['stopped_at'] != robot.stopped_at or robot.is_moving():
+            raise Failed('the car has moved since that photo; take a new one (/photo, or photo=1 on a move)', 409)
+        return entry['raw']
+
+    @app.route('/approach', methods=['GET', 'POST'])
+    def approach():
+        box = box_arg()
+        raw = shot_for_approach()
+        width_share = float_arg('width', DEFAULT_APPROACH_WIDTH, 0.05, 0.95)
+        size_cm = float_arg('size_cm', None, 0.5, 500)
+        stop_cm = float_arg('cm', None, 1, 1000)
+        speed = int_arg('speed', DEFAULT_APPROACH_SPEED, 0, MAX_SPEED)
+        grid = flag('grid')
+        if stop_cm is not None and size_cm is None:
+            raise Failed('cm= needs size_cm= (how wide the thing really is), to tell its distance from its size')
+        try:
+            tracker = Tracker(raw, box)
+        except ValueError as e:
+            raise Failed(str(e))
+        except OSError as e:
+            raise Failed(f'that photo cannot be read ({e}); take a new one', 409)
+        width, height = tracker.size
+        framesize = FRAMESIZE_FOR_WIDTH.get(width)
+        focal_px = overlay.focal(width, fov)
+        motor = max(1, round(DEFAULT_TURN_SPEED * SPIN_FACTOR))
+        taking()
+        steps = []
+        try:
+            ensure_robot()
+            interrupt.clear()
+            logger.info('simple api: approach %s', box)
+            start = time.monotonic()
+            reason = 'max_steps'
+            frame = raw
+            with holding(framesize):
+                for _ in range(MAX_APPROACH_STEPS):
+                    x1, y1, x2, y2 = tracker.box
+                    seen = x2 - x1
+                    away = size_cm * focal_px / seen if size_cm else None
+                    if interrupt.is_set():
+                        reason = 'interrupted'
+                    elif y2 >= height - 2 or (x1 <= 1 and x2 >= width - 2):
+                        reason = 'too_close'  # it fills the picture or reaches below it
+                    elif (stop_cm is not None and away <= stop_cm) or (stop_cm is None and seen >= width_share * width):
+                        reason = 'reached'
+                    elif time.monotonic() - start > MAX_APPROACH_S:
+                        reason = 'timeout'
+                    if reason != 'max_steps':
+                        break
+                    off = overlay.degrees_at((x1 + x2) / 2, width, fov)
+                    expect = None
+                    if abs(off) >= APPROACH_TURN_MIN_DEG:
+                        turned, interrupted, blocked = turn_towards(off, motor)
+                        steps.append({'turned': turned if off > 0 else -(turned or 0)})
+                        expect = width / 2
+                        if blocked:
+                            reason = 'blocked'
+                            break
+                    else:
+                        if model is not None and away is not None:
+                            goal = stop_cm if stop_cm is not None else size_cm * focal_px / (width_share * width)
+                            step_cm = max(3.0, min(60.0, 0.6 * (away - goal)))
+                            ms = min(MAX_MS, ms_for_cm(step_cm, 'forward', speed))
+                        else:  # no distance: steps by how far it still has to grow
+                            share = seen / (width_share * width)
+                            ms = 900 if share < 0.4 else 600 if share < 0.7 else 350
+                        interrupted, blocked, stuck, driven = tracked_drive('forward', ms, speed)
+                        steps.append({'ms': ms} if driven is None else {'ms': ms, 'cm': driven})
+                        if blocked:
+                            reason = 'blocked'
+                            break
+                    for attempt in range(3):  # a frame broken on the way does not end the approach
+                        frame = settled_frame(framesize)
+                        try:
+                            found = tracker.find(frame, expect)
+                            break
+                        except OSError as e:
+                            logger.info('simple api: approach: unreadable frame (%s)', e)
+                    else:
+                        raise Failed('the camera sends unreadable pictures', 503)
+                    if found is None:
+                        reason = 'lost'
+                        break
+                    steps[-1]['box'] = list(tracker.visible_box())
+            seen = tracker.visible_box()
+            result = {'valid': True, 'reached': reason == 'reached', 'reason': reason, 'box': list(seen),
+                      'steps': steps, 'ms': round((time.monotonic() - start) * 1000),
+                      'photo': store(frame, grid=grid, box=None if reason == 'lost' else seen)}
+            if size_cm:
+                result['distance_cm'] = round(size_cm * focal_px / (tracker.box[2] - tracker.box[0]))
+            result['heading_deg'] = heading()
+            if model is not None:
+                result['pose'] = pose_info()
+            return jsonify(result)
+        except Failed as e:
+            e.data['steps'] = steps
             raise
         finally:
             move_lock.release()
@@ -377,6 +865,45 @@ def register(app, robot, camera, servo=False):
         send({'N': 100})
         logger.info('simple api: stop')
         return jsonify({'valid': True})
+
+    @app.route('/led', methods=['GET', 'POST'])
+    def led():
+        value = request.args.get('color') or request.args.get('colour') or request.args.get('mode', '')
+        brightness = request.args.get('brightness', '')
+        commands = []
+        try:
+            if value:
+                commands.append(led_command(value))
+            if brightness:
+                commands.append(led_brightness_command(brightness))
+        except ValueError as e:
+            raise Failed(str(e))
+        if not commands:
+            raise Failed('give mode=off|status, color=rrggbb and/or brightness=1..255')
+        ensure_robot()
+        for command in commands:
+            tag = f'led{next(led_ids)}'
+            since = time.time()
+            try:
+                send({**command, 'H': tag})
+            except ConnectionError as e:
+                raise lost(e)
+            until = time.monotonic() + 1.5
+            answer = None
+            while answer is None and time.monotonic() < until:
+                time.sleep(0.05)
+                answer = reply_to(tag, since)
+            if answer is None:
+                raise Failed('the car did not answer (older UNO firmware without LED control?)', 504)
+            if answer != 'ok':
+                raise Failed(f'the car refused: {answer}', 502)
+        logger.info('simple api: led %s brightness %s', value, brightness)
+        result = {'valid': True}
+        if value:
+            result['led'] = value.strip().lower()
+        if brightness:
+            result['brightness'] = int(brightness)
+        return jsonify(result)
 
     if servo:
         @app.route('/look', methods=['GET', 'POST'])
