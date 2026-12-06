@@ -6,7 +6,9 @@ from one point, the focus of expansion (FOE): its column is straight ahead (-> c
 horizon (-> camera_horizon). Patches of the first photo are found in the second (several sizes, normalised
 cross-correlation via FFT, numpy only), and the FOE is the point closest to all their motion lines.
 
-usage: tools/foe.py before.jpg after.jpg [fov_deg]   -> FOE, yaw and horizon for the config
+usage: tools/foe.py before.jpg after.jpg [fov_deg] [turn_deg]   -> FOE, yaw and horizon for the config
+  turn_deg: how far the car turned right during the drive (gyro heading after - before); it is taken out of the
+  motion, since even 2 degrees shift the whole picture by ~13 px and pull the FOE far off (needs fov_deg)
 """
 import math
 import sys
@@ -89,6 +91,14 @@ def main():
     b, _ = grey(sys.argv[2])
     fov = float(sys.argv[3]) if len(sys.argv) > 3 else None
     pairs = matches(a, b)
+    turn = float(sys.argv[4]) if len(sys.argv) > 4 else 0.0
+    if turn and fov:
+        # express the second photo's points in the first photo's orientation: a bearing seen after turning right by
+        # turn is turn larger before it
+        f_red = width / K / 2 / math.tan(math.radians(fov / 2))
+        cx = width / K / 2
+        pairs = [(x, y, cx + f_red * math.tan(math.atan((xb - cx) / f_red) + math.radians(turn)), yb)
+                 for x, y, xb, yb in pairs]
     if len(pairs) < 8:
         sys.exit(f'only {len(pairs)} matches: drive farther or face a more textured scene')
     fx, fy = foe(pairs) * K

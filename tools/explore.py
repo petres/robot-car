@@ -113,16 +113,64 @@ def visited_by_direction(pose, visited):
     return 'Places already visited, by direction from the heading (within 2.5 m): ' + '; '.join(parts) + '.\n'
 
 
+def obstacle_at(x, y, heading, dist_cm, kind):
+    """The floor point dist_cm straight ahead of (x, y) facing heading: where something was measured or hit."""
+    h = math.radians(heading)
+    return (x + dist_cm * math.sin(h), y + dist_cm * math.cos(h), kind)
+
+
+def obstacles_by_direction(pose, obstacles):
+    """For directions relative to the heading: the nearest obstacle found earlier in this run (within 1.5 m)."""
+    x, y, h = pose.get('x_cm'), pose.get('y_cm'), pose.get('heading')
+    if x is None or h is None or not obstacles:
+        return ''
+    parts = []
+    for rel in (-135, -90, -45, -20, 0, 20, 45, 90, 135, 180):
+        near = None
+        for ox, oy, kind in obstacles:
+            dx, dy = ox - x, oy - y
+            dist = math.hypot(dx, dy)
+            if dist > 150:
+                continue
+            bearing = (math.degrees(math.atan2(dx, dy)) - h + 180) % 360 - 180
+            if abs((bearing - rel + 180) % 360 - 180) <= 20 and (near is None or dist < near[0]):
+                near = (dist, kind)
+        if near:
+            parts.append(f'{rel:+d}°: {near[1]} {near[0]:.0f} cm away')
+    if not parts:
+        return ''
+    return ('Obstacles found earlier from nearby (measured by motion, hits, dark spots), by direction from the '
+            'heading; directions not listed are unknown: ' + '; '.join(parts) + '.\n')
+
+
+def known_limit(pose, heading, obstacles, half_width, margin=6):
+    """How far the car can drive facing heading before a remembered obstacle in its track (None: none known)."""
+    x, y = pose.get('x_cm'), pose.get('y_cm')
+    if x is None or heading is None:
+        return None
+    h = math.radians(heading)
+    best = None
+    for ox, oy, _ in obstacles:
+        dx, dy = ox - x, oy - y
+        if math.hypot(dx, dy) > 150:
+            continue
+        along = dx * math.sin(h) + dy * math.cos(h)
+        side = dx * math.cos(h) - dy * math.sin(h)
+        if along > 0 and abs(side) < half_width + margin and (best is None or along < best):
+            best = along
+    return best
+
+
 def shot_of(car, answer):
     """The plain photo a move or turn answer points to (None without one)."""
     url = answer.get('photo')
     return car.get(url.split('/api/', 1)[-1].lstrip('/'), raw=True) if url else None
 
 
-def ask(llm, model, key, jpeg, history, pose, visited, prompt=PROMPT):
+def ask(llm, model, key, jpeg, history, pose, visited, prompt=PROMPT, obstacles=()):
     notes = '\n'.join(history[-8:]) or '(first step)'
     text = (f'Position (dead reckoning, cm): x {pose.get("x_cm")}, y {pose.get("y_cm")}, heading {pose.get("heading")}°.\n'
-            + visited_by_direction(pose, visited) +
+            + visited_by_direction(pose, visited) + obstacles_by_direction(pose, obstacles) +
             f'Last steps:\n{notes}\n\nWhere next? Prefer directions marked new.')
     body = {'model': model, 'max_tokens': 400, 'temperature': 0.3,
             'chat_template_kwargs': {'enable_thinking': False},
@@ -160,6 +208,7 @@ def main():
     car = Car(a.car, a.api)
     history = []
     visited = []
+    obstacles = []  # (x, y, kind): floor points where something stood, this run only (dead reckoning drifts)
     for log in (a.visited or '').split(','):
         if log:
             for line in open(log):
@@ -204,6 +253,11 @@ def main():
         except OSError:
             brightness = contrast = None
         if brightness is not None and (brightness < DARK or contrast < FLAT):
+            here = car.get('pose')
+            q = here.get('pose') or {}
+            if q.get('x_cm') is not None and here.get('heading_deg') is not None:
+                obstacles.append(obstacle_at(q['x_cm'], q['y_cm'], here['heading_deg'], 10,
+                                             'dark area' if brightness < DARK else 'wall/object'))
             away = 'left' if n % 2 else 'right'
             car.get(f'move?dir=backward&cm=25&speed={SPEED}')
             car.get(f'turn?dir={away}&deg=120&speed=200')
@@ -217,13 +271,15 @@ def main():
         if pose.get('x_cm') is not None:
             visited.append((pose['x_cm'], pose['y_cm']))
         t1 = time.time()
-        asking = pool.submit(ask, a.llm, a.model, key, shot, history, pose, visited, prompt)
         ahead = None
         if measuring is not None:
             try:
                 ahead = measuring.result()
             except Exception as e:  # noqa: BLE001
                 print(f'{n}: measuring failed: {e}', flush=True)
+        if ahead and ahead.get('ahead_cm') is not None and pose.get('x_cm') is not None and pose.get('heading') is not None:
+            obstacles.append(obstacle_at(pose['x_cm'], pose['y_cm'], pose['heading'], ahead['ahead_cm'], 'obstacle'))
+        asking = pool.submit(ask, a.llm, a.model, key, shot, history, pose, visited, prompt, obstacles)
         try:
             plan = asking.result()
         except Exception as e:  # noqa: BLE001 - one bad answer: try the next photo
@@ -239,15 +295,22 @@ def main():
                 plan['cm'] = limit
         turned = None
         before_raw = last_raw
+        facing = pose.get('heading')
         if abs(plan['turn_deg']) >= 3:
             r = car.get(f"turn?dir={'right' if plan['turn_deg'] > 0 else 'left'}&deg={abs(plan['turn_deg'])}"
                         '&speed=200&photo=1')
             turned = r.get('turned')
             before_raw = shot_of(car, r)
+            facing = r.get('heading_deg', None if facing is None else facing + plan['turn_deg'])
+        known = known_limit(pose, facing, obstacles, half_width)
+        if known is not None and plan['cm'] > known - KEEP_CLEAR_CM:
+            capped += f" (capped from {plan['cm']}: remembered obstacle {known:.0f} cm ahead)"
+            plan['cm'] = max(0, int(known - KEEP_CLEAR_CM))
         moved = {}
         measuring, last_raw = None, before_raw
         leg_cm, after_photo = 0.0, None  # the last straight leg: from before_raw to after_photo
-        measured_way = ahead and ahead.get('ahead_cm') is not None and abs(plan['turn_deg']) <= SAME_WAY_DEG
+        measured_way = (ahead and ahead.get('ahead_cm') is not None and abs(plan['turn_deg']) <= SAME_WAY_DEG) \
+            or known is not None
         if plan['cm'] > PROBE_CM + 5 and not measured_way:
             # nothing measured this way yet: probe first, then drive the rest only as far as the probe says is free
             first = car.get(f"move?dir=forward&cm={PROBE_CM}&speed={SPEED}&photo=1")
@@ -257,6 +320,11 @@ def main():
                 probe = None
                 if before_raw and probe_raw and (first.get('cm') or 0) >= 5:
                     probe = free_ahead(before_raw, probe_raw, first['cm'], xc, yh, focal, half_width)
+                fp = first.get('pose') or {}
+                if probe and probe.get('ahead_cm') is not None and fp.get('x_cm') is not None \
+                        and first.get('heading_deg') is not None:
+                    obstacles.append(obstacle_at(fp['x_cm'], fp['y_cm'], first['heading_deg'], probe['ahead_cm'],
+                                                 'obstacle'))
                 rest = plan['cm'] - (first.get('cm') or 0)
                 if probe and probe.get('ahead_cm') is not None:
                     rest = min(rest, probe['ahead_cm'] - KEEP_CLEAR_CM)
@@ -271,6 +339,9 @@ def main():
             moved = car.get(f"move?dir=forward&cm={plan['cm']}&speed={SPEED}&photo=1")
             leg_cm, after_photo = moved.get('cm') or 0, moved
         if moved.get('blocked') or moved.get('stuck'):
+            mp = moved.get('pose') or {}
+            if mp.get('x_cm') is not None and moved.get('heading_deg') is not None:
+                obstacles.append(obstacle_at(mp['x_cm'], mp['y_cm'], moved['heading_deg'], 3, 'hit'))
             car.get(f'move?dir=backward&cm=12&speed={SPEED}')
             last_raw = None
         elif after_photo is not None:
@@ -284,7 +355,7 @@ def main():
                   + (f', HIT on the {hit or "front"} (backed off 12 cm)' if moved.get('blocked') else '')
                   + (', STUCK (backed off)' if moved.get('stuck') else ''))
         history.append(f"{n}: saw: {plan.get('see', '')[:160]}; first in the way: {plan.get('first_in_way', '?')} -> {result}")
-        rec = {'n': n, 't': round(t0, 1), 'pose': pose, 'plan': plan, 'turned': turned, 'move': moved, 'ahead': ahead,
+        rec = {'obstacles': len(obstacles), 'n': n, 't': round(t0, 1), 'pose': pose, 'plan': plan, 'turned': turned, 'move': moved, 'ahead': ahead,
                'battery_v': v, 's_photo': round(t1 - t0, 1), 's_model': round(t2 - t1, 1),
                's_total': round(time.time() - t0, 1)}
         with open(f'{a.out}/log.jsonl', 'a') as f:

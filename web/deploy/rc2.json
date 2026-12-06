@@ -16,10 +16,10 @@
         "height_cm": 10,
         "camera_height_cm": 9.5,
         "camera_position": "front centre",
-        "camera_horizon": 0.387,
+        "camera_horizon": 0.435,
         "camera_fov_deg": 93,
         "camera_offset_cm": 0,
-        "camera_yaw_deg": -13
+        "camera_yaw_deg": -10
     },
     "line_sensor": false,
     "distance": {
