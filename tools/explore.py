@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Explore the flat with a robot car, steered by a local vision model (OpenAI-compatible API, e.g. vLLM on gx10).
+
+Loop: photo with scales -> the model answers with JSON {see, turn_deg, cm, why} -> turn, drive cm (a hit backs off
+by itself) -> next photo. Each step goes to <out>/log.jsonl with the photo saved as <out>/<n>.jpg, so a map of what
+was seen where can be built from it afterwards.
+
+usage: LLM_KEY=... tools/explore.py [--car rc2] [--steps 40] [--out .build/explore/<time>]
+  car API: through `ssh apps.pepi` to the car's server on pepi (rc1 :8781, rc2 :8782), or --api URL
+  LLM: --llm https://p8000.dgx.abteil.org/v1 --model gx10 (key from $LLM_KEY; on the laptop:
+       LLM_KEY=$(secret-tool lookup service vllm-gx10 user api))
+"""
+import argparse
+import base64
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+from io import BytesIO
+
+from concurrent.futures import ThreadPoolExecutor
+
+from PIL import Image, ImageStat
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from expansion import free_ahead  # noqa: E402
+
+PORTS = {'rc1': 8781, 'rc2': 8782}
+SPEED = 110
+MAX_CM = 120
+MIN_BATTERY_V = 7.0
+DARK = 28  # mean brightness of a photo (0..255, scales included) below which the car backs off by itself
+KEEP_CLEAR_CM = 15  # never drive closer than this to what the motion measured straight ahead
+SAME_WAY_DEG = 15  # a turn up to this keeps the measurement valid
+FLAT = 16  # contrast (std) above the horizon below which the photo shows only a blurred surface right in front
+
+PROMPT = """You steer a small robot car (24 cm long, 16 cm wide, 10 cm high) exploring a flat. Its camera is
+2.5 cm above the floor. The photo has scales: yellow degrees along the top (angle from the car's heading; turn by
+that angle to face a thing), a dashed yellow line = straight ahead, the cyan horizon line, two cyan lines on the
+floor = the car's track (anything standing between them is in the way), cyan floor distances in cm on the right
+(only reliable up to about 50 cm; farther away judge distance by size: a door is 80 cm wide, a chair seat 40 cm).
+On the glossy floor things are mirrored: their foot is where thing and reflection meet.
+
+Goal: see as much of the flat as possible. Prefer open floor leading to places not seen yet (doors, corridors,
+other rooms), avoid driving back to where you were. Pass furniture legs with at least 10 cm to spare. It can drive
+under things only with more than 11 cm free below. Do not drive into dark areas (under sofas, beds, cupboards,
+deep under tables): the camera sees nothing there. If a thing stands right in front (closer than 25 cm), turn
+away from it by at least 60° before driving.
+
+First decide the direction, then look along the car's track in that direction (after the turn the track is
+centred on that angle): what is the FIRST thing standing on the floor there (chair or table leg, wall, box, cable,
+shoe) and how far is it? Chair legs are thin and easy to miss: look for them. Drive at most that distance minus 15 cm.
+
+Answer with JSON only:
+{"see": "<short: what is where, with angles>", "turn_deg": <-180..180, positive = right>,
+ "first_in_way": "<the first thing in the track in that direction, and its estimated distance in cm, or 'nothing within 120 cm'>",
+ "cm": <0..120, how far to drive straight after turning>,
+ "why": "<short>"}
+If the way ahead is unclear after turning, give a small cm (20-40): you get a new photo after every move.
+After a HIT or STUCK in the last step: choose a direction at least 60° different from the one that failed.
+A wall that fills most of the picture and looks blurred is very close (under 20 cm), not far away."""
+
+
+class Car:
+    def __init__(self, car, api=None):
+        self.api = api
+        self.port = PORTS[car]
+
+    def get(self, path, raw=False, timeout=60):
+        if self.api:
+            data = urllib.request.urlopen(self.api.rstrip('/') + '/' + path, timeout=timeout).read()
+        else:
+            data = subprocess.run(['ssh', 'apps.pepi', f"curl -s -m {timeout} '127.0.0.1:{self.port}/api/{path}'"],
+                                  capture_output=True, timeout=timeout + 30).stdout
+        if raw:
+            return data
+        try:
+            return json.loads(data)
+        except ValueError:
+            return {'valid': False, 'error': data[:200].decode(errors='replace')}
+
+
+def visited_by_direction(pose, visited):
+    """For directions relative to the heading: how far away the nearest place the car has already been lies."""
+    x, y, h = pose.get('x_cm'), pose.get('y_cm'), pose.get('heading')
+    if x is None or h is None:
+        return ''
+    parts = []
+    for rel in (-135, -90, -45, -20, 0, 20, 45, 90, 135, 180):
+        near = None
+        for vx, vy in visited[:-1]:
+            dx, dy = vx - x, vy - y
+            dist = math.hypot(dx, dy)
+            if dist < 30 or dist > 250:
+                continue
+            bearing = (math.degrees(math.atan2(dx, dy)) - h + 180) % 360 - 180
+            if abs((bearing - rel + 180) % 360 - 180) <= 20:
+                near = dist if near is None else min(near, dist)
+        parts.append(f'{rel:+d}°: ' + (f'been there {near:.0f} cm away' if near else 'new'))
+    return 'Places already visited, by direction from the heading (within 2.5 m): ' + '; '.join(parts) + '.\n'
+
+
+def ask(llm, model, key, jpeg, history, pose, visited):
+    notes = '\n'.join(history[-8:]) or '(first step)'
+    text = (f'Position (dead reckoning, cm): x {pose.get("x_cm")}, y {pose.get("y_cm")}, heading {pose.get("heading")}°.\n'
+            + visited_by_direction(pose, visited) +
+            f'Last steps:\n{notes}\n\nWhere next? Prefer directions marked new.')
+    body = {'model': model, 'max_tokens': 400, 'temperature': 0.3,
+            'chat_template_kwargs': {'enable_thinking': False},
+            'messages': [{'role': 'system', 'content': PROMPT},
+                         {'role': 'user', 'content': [
+                             {'type': 'image_url',
+                              'image_url': {'url': 'data:image/jpeg;base64,' + base64.b64encode(jpeg).decode()}},
+                             {'type': 'text', 'text': text}]}]}
+    req = urllib.request.Request(llm.rstrip('/') + '/chat/completions', json.dumps(body).encode(),
+                                 {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key})
+    answer = json.load(urllib.request.urlopen(req, timeout=120))['choices'][0]['message']['content']
+    found = re.search(r'\{.*\}', answer, re.S)
+    if not found:
+        raise ValueError(f'no JSON in the answer: {answer[:200]}')
+    plan = json.loads(found.group(0))
+    plan['turn_deg'] = max(-180, min(180, int(round(float(plan.get('turn_deg', 0))))))
+    plan['cm'] = max(0, min(MAX_CM, int(round(float(plan.get('cm', 0))))))
+    return plan
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('--car', default='rc2', choices=sorted(PORTS))
+    p.add_argument('--api')
+    p.add_argument('--steps', type=int, default=40)
+    p.add_argument('--llm', default='https://p8000.dgx.abteil.org/v1')
+    p.add_argument('--model', default='gx10')
+    p.add_argument('--out', default=time.strftime('.build/explore/%Y-%m-%d-%H%M%S'))
+    p.add_argument('--visited', help='log.jsonl files of earlier runs (comma-separated): their places count as visited')
+    a = p.parse_args()
+    key = os.environ.get('LLM_KEY')
+    if not key:
+        sys.exit('set LLM_KEY')
+    os.makedirs(a.out, exist_ok=True)
+    car = Car(a.car, a.api)
+    history = []
+    visited = []
+    for log in (a.visited or '').split(','):
+        if log:
+            for line in open(log):
+                q = json.loads(line).get('pose') or {}
+                if q.get('x_cm') is not None:
+                    visited.append((q['x_cm'], q['y_cm']))
+    g = car.get('car')
+    width_px, height_px = 800, 600  # medium photos
+    focal = width_px / 2 / math.tan(math.radians(float(g.get('camera_fov_deg', 60)) / 2))
+    xc = width_px / 2 - focal * math.tan(math.radians(float(g.get('camera_yaw_deg', 0) or 0)))
+    yh = float(g.get('camera_horizon', 0.5)) * height_px
+    half_width = float(g.get('width_cm', 16)) / 2
+    pool = ThreadPoolExecutor(2)
+    last_raw = None  # a plain photo taken here, facing this way (before the next turn)
+    measuring = None  # future: free_ahead from the last move
+    for n in range(a.steps):
+        st = car.get('status')
+        if not st.get('is_connected'):
+            print('car not connected (POST /api/connect on the server)', flush=True)
+            break
+        v = st.get('battery_v')
+        if v and v < MIN_BATTERY_V:
+            print(f'battery {v} V: stop', flush=True)
+            break
+        t0 = time.time()
+        shot = car.get('photo?grid=1', raw=True)
+        open(f'{a.out}/{n}.jpg', 'wb').write(shot)
+        try:
+            grey = Image.open(BytesIO(shot)).convert('L')
+            brightness = ImageStat.Stat(grey).mean[0]
+            contrast = ImageStat.Stat(grey.crop((120, 40, 780, 280))).stddev[0]  # above the horizon
+        except OSError:
+            brightness = contrast = None
+        if brightness is not None and (brightness < DARK or contrast < FLAT):
+            away = 'left' if n % 2 else 'right'
+            car.get(f'move?dir=backward&cm=25&speed={SPEED}')
+            car.get(f'turn?dir={away}&deg=120&speed=200')
+            what = 'almost black' if brightness < DARK else 'one blurred surface (something right in front)'
+            history.append(f'{n}: the photo was {what}: backed off 25 cm and turned 120° {away}')
+            last_raw, measuring = None, None
+            print(f'{n}: {what} (brightness {brightness:.0f}, contrast {contrast:.0f}): back 25, turn 120 {away}', flush=True)
+            continue
+        pose_answer = car.get('pose')
+        pose = dict(pose_answer.get('pose') or {}, heading=pose_answer.get('heading_deg'))
+        if pose.get('x_cm') is not None:
+            visited.append((pose['x_cm'], pose['y_cm']))
+        t1 = time.time()
+        asking = pool.submit(ask, a.llm, a.model, key, shot, history, pose, visited)
+        ahead = None
+        if measuring is not None:
+            try:
+                ahead = measuring.result()
+            except Exception as e:  # noqa: BLE001
+                print(f'{n}: measuring failed: {e}', flush=True)
+        try:
+            plan = asking.result()
+        except Exception as e:  # noqa: BLE001 - one bad answer: try the next photo
+            print(f'{n}: model failed: {e}', flush=True)
+            history.append(f'{n}: (no answer)')
+            continue
+        t2 = time.time()
+        capped = ''
+        if ahead and ahead.get('ahead_cm') is not None and abs(plan['turn_deg']) <= SAME_WAY_DEG:
+            limit = max(0, ahead['ahead_cm'] - KEEP_CLEAR_CM)
+            if plan['cm'] > limit:
+                capped = f" (capped from {plan['cm']}: measured {ahead['ahead_cm']} cm free ahead)"
+                plan['cm'] = limit
+        turned = None
+        before_raw = last_raw
+        if abs(plan['turn_deg']) >= 3:
+            r = car.get(f"turn?dir={'right' if plan['turn_deg'] > 0 else 'left'}&deg={abs(plan['turn_deg'])}"
+                        '&speed=200&photo=1')
+            turned = r.get('turned')
+            before_raw = car.get(r['photo'].split('/api/', 1)[-1].lstrip('/'), raw=True) if r.get('photo') else None
+        moved = {}
+        measuring, last_raw = None, before_raw
+        if plan['cm'] >= 3:
+            moved = car.get(f"move?dir=forward&cm={plan['cm']}&speed={SPEED}&photo=1")
+            after_raw = car.get(moved['photo'].split('/api/', 1)[-1].lstrip('/'), raw=True) if moved.get('photo') else None
+            last_raw = after_raw
+            if moved.get('blocked') or moved.get('stuck'):
+                car.get(f'move?dir=backward&cm=8&speed={SPEED}')
+                last_raw = None
+            elif before_raw and after_raw and (moved.get('cm') or 0) >= 5:
+                measuring = pool.submit(free_ahead, before_raw, after_raw, moved['cm'], xc, yh, focal, half_width)
+        hit = (moved.get('hit') or {}).get('side') if moved.get('blocked') else None
+        seen_ahead = f", measured free ahead before: {ahead.get('ahead_cm')} cm" if ahead else ''
+        result = (f"turned {plan['turn_deg']:+d}°, drove {moved.get('cm', 0)} of {plan['cm']} cm{capped}{seen_ahead}"
+                  + (f', HIT on the {hit or "front"} (backed off 8 cm)' if moved.get('blocked') else '')
+                  + (', STUCK (backed off)' if moved.get('stuck') else ''))
+        history.append(f"{n}: saw: {plan.get('see', '')[:160]}; first in the way: {plan.get('first_in_way', '?')} -> {result}")
+        rec = {'n': n, 't': round(t0, 1), 'pose': pose, 'plan': plan, 'turned': turned, 'move': moved, 'ahead': ahead,
+               'battery_v': v, 's_photo': round(t1 - t0, 1), 's_model': round(t2 - t1, 1),
+               's_total': round(time.time() - t0, 1)}
+        with open(f'{a.out}/log.jsonl', 'a') as f:
+            f.write(json.dumps(rec) + '\n')
+        print(f"{n}: [{rec['s_model']}s/{rec['s_total']}s] in the way: {plan.get('first_in_way', '?')[:70]} | {result} | {plan.get('why', '')[:70]}",
+              flush=True)
+
+
+if __name__ == '__main__':
+    main()
