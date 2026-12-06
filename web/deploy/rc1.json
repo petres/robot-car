@@ -17,7 +17,8 @@
         "camera_height_cm": 6.5,
         "camera_position": "front centre",
         "camera_horizon": 0.5,
-        "camera_fov_deg": 78
+        "camera_fov_deg": 78,
+        "camera_offset_cm": -3
     },
     "distance": {
         "battery_v": 8.0,

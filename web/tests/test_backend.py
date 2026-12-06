@@ -324,6 +324,7 @@ try:
     dt = time.monotonic() - t
     check('/move: blocked by a bump, ends early', r.get('blocked') is True and not r['interrupted'] and dt < 1.5,
           f'{dt:.2f}s {r}')
+    check('/move: the gyro twist tells the side that hit', r.get('hit') == {'side': 'right', 'twist_deg': 15}, r)
     # sharp photos: taken once the car has rested for 0.7 s
     requests.get(API + '/move', params={'dir': 'forward', 'ms': 100}, timeout=10)
     t = time.monotonic()
@@ -386,6 +387,14 @@ try:
     r = requests.get(API + '/drive', params={'s': 3, 'speed': 77}, timeout=20).json()
     check('/drive: blocked by a bump, ends early with a photo after the stop', r.get('blocked') is True
           and r['ms'] < 1000 and r['photos'][-1]['moving'] is False, r)
+    check('/drive: hit side in hits', [h.get('side') for h in r.get('hits', [])] == ['right'], r)
+    turns_before = fake_log().count('"N":120')
+    r = requests.get(API + '/drive', params={'s': 4, 'speed': 77, 'on_hit': 'deflect'}, timeout=40).json()
+    check('/drive?on_hit=deflect: dodges each hit (back, turn left away, sidestep, turn back), at most 3 times',
+          [h['side'] for h in r.get('hits', [])] == ['right'] * 4 and r['blocked'] is True
+          and fake_log().count('"N":120') - turns_before == 6, r)
+    r = requests.get(API + '/drive', params={'dir': 'forward-left', 'on_hit': 'deflect'}, timeout=5)
+    check('/drive?on_hit=deflect on a curve: refused', r.status_code == 400, r.text)
     r = requests.get(API + '/drive', params={'s': 6, 'speed': 78}, timeout=20).json()
     check('/drive: stuck (driving, picture unchanged) stops it', r.get('stuck') is True and not r['blocked']
           and 2000 < r['ms'] < 3500, r)
@@ -433,7 +442,7 @@ try:
     check('/photo?grid=1: scales drawn on it', img is not None and r.content != raw)
     # the floor in perspective (drawn() falls back to the plain photo on errors, so check the overlay directly)
     import overlay
-    horizon, lines, marks = overlay.floor_view(640, 480, 60, {'left': -8, 'right': 8, 'camera_height': 2,
+    horizon, lines, marks, _ = overlay.floor_view(640, 480, 60, {'left': -8, 'right': 8, 'camera_height': 2,
                                                                'horizon': 0.625})
     f = overlay.focal(640, 60)
     rows = {d: y for d, y, _, _ in marks}
@@ -444,6 +453,25 @@ try:
     Image.new('RGB', (640, 480), (90, 90, 90)).save(plain, 'JPEG')
     drawn = overlay.annotate(plain.getvalue(), 60, grid=True, floor={'left': -8, 'right': 8, 'camera_height': 2})
     check('floor view drawn on a photo', drawn != overlay.annotate(plain.getvalue(), 60, grid=True))
+    # /measure: a point of a photo from the camera geometry (test car: 16 cm wide, 10 high, camera 2 cm, fov 60)
+    shot = requests.get(API + '/photo', timeout=10).headers.get('X-Shot')
+    f800 = overlay.focal(800, 60)
+    m = requests.get(API + '/measure', params={'shot': shot, 'x': 400 + f800 * 20 / 50, 'y': 300 + f800 * 2 / 50},
+                     timeout=5).json()
+    check('/measure: a floor point 50 cm ahead, 20 cm right: distance, side, outside the track, not in the way',
+          m.get('distance_cm') == 50 and m.get('side_cm') == 20 and m.get('outside_track_cm') == 12
+          and m.get('in_the_way') is False and m.get('distance_from') == 'floor', m)
+    m = requests.get(API + '/measure', params={'shot': shot, 'x': 400, 'y': 300 - f800 * 4 / 50,
+                                               'foot_y': 300 + f800 * 2 / 50}, timeout=5).json()
+    check('/measure: a rail 6 cm above the floor straight ahead is in the way', m.get('height_cm') == 6
+          and m.get('in_the_way') is True, m)
+    m = requests.get(API + '/measure', params={'shot': shot, 'x': 300, 'x2': 300 + f800 * 30 / 120, 'y': 250,
+                                               'width_cm': 30}, timeout=5).json()
+    check('/measure: distance from a known width', m.get('distance_cm') == 120 and m.get('distance_from') == 'width', m)
+    m = requests.get(API + '/measure', params={'shot': shot, 'x': 400, 'y': 200}, timeout=5).json()
+    check('/measure: above the horizon without foot_y: no distance, a note', 'distance_cm' not in m and m.get('note'), m)
+    r = requests.get(API + '/measure', params={'shot': '/shots/99999.jpg', 'x': 1, 'y': 1}, timeout=5)
+    check('/measure: unknown photo 404', r.status_code == 404, r.text)
     r = requests.get(API + '/', timeout=5)
     check('docs at /: distance calibration listed', 'Distance: calibrated from 6 measured moves' in r.text,
           r.text[r.text.find('- Distance'):][:200])
@@ -545,7 +573,7 @@ try:
     n = requests.post(API + '/mcp', json={'jsonrpc': '2.0', 'method': 'notifications/initialized'}, timeout=5)
     check('mcp notification: 202, no body', n.status_code == 202 and not n.content, n.status_code)
     names = [t['name'] for t in rpc('tools/list').get('result', {}).get('tools', [])]
-    check('mcp tools/list', {'look', 'drive', 'move', 'turn', 'scan', 'approach', 'goto', 'home', 'pose', 'status', 'stop',
+    check('mcp tools/list', {'look', 'drive', 'move', 'turn', 'scan', 'approach', 'goto', 'home', 'measure', 'pose', 'status', 'stop',
                              'led', 'pan_camera'} == set(names), names)
     r = rpc('tools/call', {'name': 'look', 'arguments': {}})
     c = r.get('result', {}).get('content', [])

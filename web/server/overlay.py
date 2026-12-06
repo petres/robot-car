@@ -13,7 +13,9 @@ SHADOW = (0, 0, 0)
 TRACK_COLOUR = (0, 210, 255)
 TRACK_FAR_CM = 300         # the track lines end this far ahead
 FLOOR_MARKS_CM = (10, 15, 20, 30, 50, 100)  # floor distances marked (beyond 1 m the rows crowd at the horizon)
-LABEL_ORDER_CM = (10, 20, 50, 100, 30, 15)  # labelled in this order, each only with a label height of room
+LABEL_ORDER_CM = (10, 20, 50, 100, 30, 15)
+OUTLINE_CM = (20, 50, 100)  # the car's cross-section drawn at these distances (with the car's height)
+OUTLINE_COLOUR = (255, 120, 220)  # labelled in this order, each only with a label height of room
 
 
 def focal(width, fov_deg):
@@ -40,7 +42,8 @@ def _font(size):
 
 def floor_view(width, height, fov_deg, floor, far_cm=TRACK_FAR_CM):
     """The floor in perspective, for a photo: (horizon row, track lines [(x_near, y_near, x_far, y_far)] for the
-    car's left and right side, distance marks [(d_cm, row, x_left, x_right)]). floor: dict with left, right
+    car's left and right side, distance marks [(d_cm, row, x_left, x_right)], car outlines [(d_cm, top row)]:
+    the top of the car's cross-section standing d cm ahead, with car_height in floor). floor: dict with left, right
     (the car's sides in cm, relative to the camera, left negative), camera_height (cm) and horizon (the row of
     the horizon as a share of the photo height; 0.5 for a level camera). A pinhole camera: the floor point d cm
     ahead and X cm to the side is at column w/2 + F X / d, row horizon + F H / d."""
@@ -58,7 +61,10 @@ def floor_view(width, height, fov_deg, floor, far_cm=TRACK_FAR_CM):
         lines.append((x0, horizon + f * cam_h / d0, width / 2 + f * side / far_cm, horizon + f * cam_h / far_cm))
     marks = [(d, horizon + f * cam_h / d, width / 2 + f * floor['left'] / d, width / 2 + f * floor['right'] / d)
              for d in FLOOR_MARKS_CM if d > near]
-    return horizon, lines, marks
+    outlines = []
+    if floor.get('car_height'):  # the car's cross-section (width x height) standing at these distances
+        outlines = [(d, horizon - f * (floor['car_height'] - cam_h) / d) for d in OUTLINE_CM if d > near]
+    return horizon, lines, marks, outlines
 
 
 def annotate(jpeg, fov_deg, grid=True, box=None, floor=None, quality=88):
@@ -96,11 +102,16 @@ def annotate(jpeg, fov_deg, grid=True, box=None, floor=None, quality=88):
             d.line([(0, y), (size * 0.5, y)], fill=COLOUR + (200,), width=line)
             label((size * 0.6, y), str(y), 'lm')
     if grid and floor is not None:
-        horizon, lines, marks = floor_view(w, h, fov_deg, floor)
+        horizon, lines, marks, outlines = floor_view(w, h, fov_deg, floor)
         for x in range(0, w, size):  # the horizon, dashed: the camera's eye level
             d.line([(x, horizon), (x + size * 0.4, horizon)], fill=TRACK_COLOUR + (110,), width=line)
         for x0, y0, x1, y1 in lines:
             d.line([(x0, y0), (x1, y1)], fill=TRACK_COLOUR + (190,), width=line + 1)
+        tops = dict(outlines)
+        for dist, y, xl, xr in marks:  # the car's outline: what would hit it there
+            if dist in tops:
+                top = tops[dist]
+                d.line([(xl, y), (xl, top), (xr, top), (xr, y)], fill=OUTLINE_COLOUR + (150,), width=line)
         rows = {}
         for dist, y, xl, xr in marks:
             d.line([(max(0, xl), y), (min(w - 1, xr), y)], fill=TRACK_COLOUR + (110,), width=line)

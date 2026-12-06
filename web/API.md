@@ -20,7 +20,8 @@ right in the answers.
 | `GET /move?dir=forward&ms=500&speed=100` | drive, then stop. Answers when the car has stopped. |
 | `GET /turn?dir=left&deg=90` | turn on the spot by an angle, measured by the car's gyro. Answers when done. |
 | `GET /scan?n=8` | look around: `n` photos (2 to 12), turning right by 360/`n` degrees between them, and on to the start direction after the last (it ends facing the way it started; `heading_deg` in the answer) |
-| `GET /drive?dir=forward&s=4&every=1` | drive slowly for `s` seconds (or `cm` far, with the distance calibration), taking a photo every `every` seconds on the way; the way to explore |
+| `GET /drive?dir=forward&s=4&every=1` | drive slowly for `s` seconds (or `cm` far, with the distance calibration), taking a photo every `every` seconds on the way; the way to explore. `on_hit=deflect`: after a hit back off, sidestep away from it, face the old heading and drive on; `hits` in the answer |
+| `GET /measure?shot=/shots/12.jpg&x=410&y=330` | where a point of a photo is, from the camera geometry: `bearing_deg`, `distance_cm` (from `foot_y`, the row where the thing stands on the floor, default `y`; or from `x2` + `width_cm`, its real width), `side_cm` (right of the car's middle), `height_cm` above the floor, `outside_track_cm` (negative: inside the car's track), `in_the_way`; also `width_cm` with `x2` |
 | `GET /approach?shot=/shots/12.jpg&box=410,220,470,300` | drive up to a thing marked in a photo: turns towards it and steps closer, following it from photo to photo |
 | `GET /goto?x_cm=50&y_cm=120` | drive to a position (cm from the start), by dead reckoning; needs the distance calibration |
 | `GET /home` | drive back to the start (`face=1`: and turn the way it faced there) |
@@ -72,7 +73,8 @@ ahead (−30° … +30°; turn by the angle read there to face a thing, + is rig
 middle, and pixel positions along the bottom and left edges (to give a box for `/approach`). With the
 car's size in the config also the floor in cyan: the horizon (dashed), the car's track (two lines where its
 sides pass when it drives straight on) and floor distances in cm along the right edge (where a thing stands
-on the floor; good to about 1 m), see "This car".
+on the floor; good to about 1 m), and in pink the car's outline (its width and height) standing 20, 50 and
+100 cm ahead: what reaches into an outline would hit the car there. See "This car".
 
 `/turn` parameters:
 
@@ -182,6 +184,10 @@ photos when it matters.
 
 - **Explore with `/drive`**: drive slowly (speed 70–100) for 3–5 s with a photo every second, look at
   the photos, then decide. That covers ground much faster than a photo after every short `/move`.
+- **Measure instead of guessing**: `/measure` with a photo point gives distance, side and height (e.g.
+  the underside of a chair rail: will the car fit under it?). The car needs about 8 cm beside its track.
+- **Hits**: answers say which side hit (`hit` / `hits`: `side`, `twist_deg`, from the gyro). Back off and
+  turn away from that side; `/drive?on_hit=deflect` does that by itself (up to 3 times per drive).
 - **Never drive farther than the floor is free**: before each leg find the first thing standing in the
   track (between the cyan lines: chair and table legs, cables), read its distance off the cm scale where it
   touches the floor (beyond 1 m: from its size), and drive with `cm=` to stop well before it. `/drive` does

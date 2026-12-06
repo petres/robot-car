@@ -29,6 +29,7 @@ import time
 from flask import Response, jsonify, request, send_file
 
 import overlay
+from camera import jpeg_size
 from odometry import CURVE_FACTOR, DistanceModel, Pose
 from robot import led_brightness_command, led_command
 from stuck import EVERY_S, WINDOW_S, StuckWatch
@@ -89,6 +90,15 @@ DEFAULT_APPROACH_WIDTH = 0.35   # /approach: stop when the thing is this share o
 MAX_APPROACH_STEPS, MAX_APPROACH_S = 25, 90
 APPROACH_TURN_MIN_DEG = 4       # /approach: turn towards the thing when it is this far off centre
 DEFAULT_APPROACH_SPEED = 80
+MEASURE_UNSURE_CM = 150   # /measure: floor distances beyond this are rough
+TRACK_MARGIN_CM = 8       # /measure: a thing less than this outside the car's track counts as in the way (test
+                          # drives: legs 2-7 cm outside the drawn track were hit)
+# /drive?on_hit=deflect: after a hit back off, turn away, sidestep, face the old heading, drive on (at most
+# MAX_DEFLECTS times); the sidestep moves the car about sin(turn) x side cm sideways
+MAX_DEFLECTS = 3
+DEFLECT_BACK_CM, DEFLECT_SIDE_CM, DEFLECT_TURN_DEG = 6, 16, 35
+DEFLECT_SPEED, DEFLECT_TURN_MOTOR = 80, 90
+DEFLECT_GUESS_CM_S = 15   # without the distance calibration
 # /approach: not_closer when the box has not grown by APPROACH_GROWN since it last did, although the steps
 # since then should have made it grow by APPROACH_EXPECTED (with size_cm), or after APPROACH_NOT_CLOSER_CM of
 # driving (without size_cm), or APPROACH_NOT_CLOSER_STEPS steps (without the calibration). The tracker sees
@@ -136,6 +146,13 @@ def car_geometry(car):
     return geometry
 
 
+def twist(before, after):
+    """Signed heading change in degrees (-180..180, positive: turned right); None if unknown."""
+    if before is None or after is None:
+        return None
+    return (after - before + 180) % 360 - 180
+
+
 def car_floor(car):
     """The floor geometry for drawing it on photos (overlay.floor_view): the car's sides relative to the camera,
     camera height, horizon row; None without width_cm and camera_height_cm in the config."""
@@ -145,7 +162,8 @@ def car_floor(car):
         return None
     offset = float(g.get('camera_offset_cm', 0))  # camera right of the car's middle
     return {'left': -width / 2 - offset, 'right': width / 2 - offset, 'camera_height': float(height),
-            'horizon': float(g.get('camera_horizon', 0.5))}
+            'horizon': float(g.get('camera_horizon', 0.5)), 'offset': offset,
+            'car_height': float(g['height_cm']) if g.get('height_cm') else None}
 
 
 def car_section(car, model=None):
@@ -249,6 +267,7 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
     model = DistanceModel.from_config(distance)
     pose = Pose()
     pose_state = {'restarts': robot.uno_restarts, 'note': None}
+    last_drive = {'twist': None}  # the gyro's turn during the last drive that ended blocked
 
     def send(command):
         robot.send(json.dumps(command, separators=(',', ':')), client=CLIENT, seq=next(seq))
@@ -501,6 +520,16 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
         """What the motors get: turning on the spot at SPIN_FACTOR of the speed."""
         return max(1, round(speed * SPIN_FACTOR)) if direction in SPINS else speed
 
+    def hit_info(direction):
+        """Which side hit something, from the gyro's twist during the last drive that ended blocked: going
+        forward, a thing held back on the right turns the car right (heading up), going backward left; None
+        for curves (they turn anyway) or without a twist reading."""
+        turned = last_drive.get('twist')
+        if turned is None or direction not in ('forward', 'backward'):
+            return None
+        right = (turned > 0) == (direction == 'forward')
+        return {'side': 'right' if right else 'left', 'twist_deg': round(turned)}
+
     def tracked_drive(direction, ms, target, on_tick=None, watch=None):
         """drive_for, and the estimated distance added to the position. Returns
         (interrupted, blocked, stuck, cm driven or None without calibration)."""
@@ -508,6 +537,7 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
         before = heading()  # asked now: the last report may be from before a turn
         start = time.monotonic()
         interrupted, blocked, stuck = drive_for(direction, ms, target, on_tick, watch)
+        last_drive['twist'] = twist(before, heading()) if blocked else None
         if model is None or direction in SPINS:
             return interrupted, blocked, stuck, None
         driven = (time.monotonic() - start) * 1000
@@ -519,6 +549,27 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
             cm = -cm
         pose.add(cm, before, heading(), sure=not (stuck or blocked))
         return interrupted, blocked, stuck, round(cm, 1)
+
+    def dodge(direction, side, aim):
+        """After a hit on `side` while driving `direction`: back off, turn away, sidestep, and face `aim` again,
+        so the drive can go on beside the thing. False if that did not work out (blocked again, stopped)."""
+        back = 'backward' if direction == 'forward' else 'forward'
+        away = -DEFLECT_TURN_DEG if (side == 'right') == (direction == 'forward') else DEFLECT_TURN_DEG
+        logger.info('simple api: hit on the %s, dodging', side)
+        steps = [lambda: tracked_drive(back, ms_or(DEFLECT_BACK_CM, back, DEFLECT_SPEED), DEFLECT_SPEED)[1],
+                 lambda: turn_towards(away, DEFLECT_TURN_MOTOR)[2],
+                 lambda: tracked_drive(direction, ms_or(DEFLECT_SIDE_CM, direction, DEFLECT_SPEED), DEFLECT_SPEED)[1],
+                 lambda: turn_towards(twist(heading(), aim) or 0, DEFLECT_TURN_MOTOR)[2]]
+        for step in steps:
+            if interrupt.is_set() or step():
+                return False
+        return True
+
+    def ms_or(cm, direction, speed):
+        """Milliseconds for cm with the calibration, else a guess from DEFLECT_GUESS_CM_S."""
+        if model is not None:
+            return ms_for_cm(cm, direction, speed)
+        return round(cm / DEFLECT_GUESS_CM_S * 1000)
 
     def ms_for_cm(cm, direction, speed):
         effective = speed if direction in ('forward', 'backward') else speed * CURVE_FACTOR
@@ -561,6 +612,9 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
             interrupted, blocked, stuck, driven = tracked_drive(direction, ms, target, watch=watch)
             result = {'valid': True, 'dir': direction, 'ms': round((time.monotonic() - start) * 1000),
                       'speed': target, 'interrupted': interrupted, 'blocked': blocked, 'stuck': stuck}
+            hit = hit_info(direction) if blocked else None
+            if hit:
+                result['hit'] = hit
             if driven is not None:
                 result['cm'] = driven
             if blocked:
@@ -688,6 +742,12 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
             seconds = max(MIN_DRIVE_S, seconds)
         else:
             seconds = float_arg('s', DEFAULT_DRIVE_S, MIN_DRIVE_S, MAX_DRIVE_S)
+        on_hit = request.args.get('on_hit', 'stop')
+        if on_hit not in ('stop', 'deflect'):
+            raise Failed(f'on_hit must be stop or deflect, got {on_hit!r}')
+        deflect = on_hit == 'deflect'
+        if deflect and direction not in ('forward', 'backward'):
+            raise Failed('on_hit=deflect is for straight drives (forward, backward)')
         framesize = resolution()
         grid = flag('grid')
         taking()
@@ -715,8 +775,27 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
                                        'heading_deg': robot.fresh_heading(timeout=0.25),
                                        'change': None if change is None else round(change, 1)})
 
-                interrupted, blocked, stuck, driven = tracked_drive(direction, round(seconds * 1000), speed, on_tick,
-                                                                    watch)
+                aim = heading()
+                remaining = seconds * 1000
+                driven, hits = None, []
+                while True:
+                    began = time.monotonic()
+                    interrupted, blocked, stuck, part = tracked_drive(direction, round(remaining), speed, on_tick,
+                                                                      watch)
+                    remaining -= (time.monotonic() - began) * 1000
+                    if part is not None:
+                        driven = (driven or 0.0) + part
+                    hit = hit_info(direction) if blocked else None
+                    if hit is not None:
+                        hits.append({**hit, 't': round(time.monotonic() - start, 1)})
+                    if not (blocked and hit and deflect and len(hits) <= MAX_DEFLECTS and not interrupted
+                            and remaining > MIN_DRIVE_S * 1000):
+                        break
+                    if not dodge(direction, hit['side'], aim):
+                        break
+                    watch = stuck_watch(direction)  # a fresh start: soft start and grace again
+                if driven is not None:
+                    driven = round(driven, 1)
                 ms = round((time.monotonic() - start) * 1000)
                 last = store(settled_frame(framesize), grid=grid)
                 photos.append({'t': round(time.monotonic() - start, 1), 'moving': False, 'heading_deg': heading(),
@@ -725,6 +804,8 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
                 logger.info('simple api: drive blocked')
             result = {'valid': True, 'dir': direction, 'ms': ms, 'speed': speed, 'interrupted': interrupted,
                       'blocked': blocked, 'stuck': stuck, 'photos': photos, 'heading_deg': photos[-1]['heading_deg']}
+            if hits:
+                result['hits'] = hits
             if driven is not None:
                 result['cm'] = driven
                 result['pose'] = pose_info()
@@ -948,6 +1029,66 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
             raise
         finally:
             move_lock.release()
+
+    @app.route('/measure', methods=['GET', 'POST'])
+    def measure():
+        """Where a point of a photo is, from the camera geometry: direction, distance (where the thing stands on
+        the floor, or from its real width), sideways from the car's middle, height above the floor, and
+        whether it is in the car's way."""
+        raw = request.args.get('shot', '')
+        digits = ''.join(c for c in raw.rsplit('/', 1)[-1] if c.isdigit())
+        if not digits:
+            raise Failed(f'shot must be a photo (its id or URL, e.g. /shots/12.jpg), got {raw!r}')
+        with shots_lock:
+            entry = shots.get(int(digits))
+        if entry is None:
+            raise Failed(f'no photo {digits} (only the last {MAX_SHOTS} are kept)', 404)
+        size = jpeg_size(entry['raw'])
+        if not size:
+            raise Failed('that photo cannot be read', 409)
+        w, h = size
+        x = float_arg('x', None, -10 * w, 11 * w)
+        y = float_arg('y', None, -10 * h, 11 * h)
+        if x is None or y is None:
+            raise Failed('give x and y: a point of the photo in pixels (the scales on its edges help)')
+        foot_y = float_arg('foot_y', None, 0, h)
+        x2 = float_arg('x2', None, -10 * w, 11 * w)
+        width_cm = float_arg('width_cm', None, 0.1, 1000)
+        return jsonify({'valid': True, **measure_point(w, h, x, y, foot_y, x2, width_cm)})
+
+    def measure_point(w, h, x, y, foot_y=None, x2=None, width_cm=None):
+        f = overlay.focal(w, fov)
+        result = {'bearing_deg': round(overlay.degrees_at(x, w, fov), 1)}
+        distance = None
+        if width_cm is not None and x2 is not None and abs(x2 - x) >= 1:
+            distance, result['distance_from'] = width_cm * f / abs(x2 - x), 'width'
+        elif floor is not None:
+            horizon = floor['horizon'] * h
+            row = foot_y if foot_y is not None else y
+            if row > horizon + 0.5:
+                distance, result['distance_from'] = floor['camera_height'] * f / (row - horizon), 'floor'
+                if distance > MEASURE_UNSURE_CM:
+                    result['note'] = (f'the floor scale is rough beyond {MEASURE_UNSURE_CM} cm (a few pixels make '
+                                      'a big difference): better from the width of a thing of known size')
+            else:
+                result['note'] = ('at or above the horizon: that point is not on the floor; give foot_y (where the '
+                                  'thing stands on the floor) or x2 + width_cm (its width)')
+        else:
+            result['note'] = 'no camera height in the config: give x2 + width_cm for a distance'
+        if distance is None:
+            return result
+        side = (x - w / 2) * distance / f  # right of the camera
+        result.update(distance_cm=round(distance), side_cm=round(side + (floor['offset'] if floor else 0), 1))
+        if floor is not None:
+            result['height_cm'] = round(floor['camera_height'] + (floor['horizon'] * h - y) * distance / f, 1)
+            # how far outside the car's track (where its sides pass driving straight on); negative: in the way
+            outside = max(floor['left'] - side, side - floor['right'])
+            result['outside_track_cm'] = round(outside, 1)
+            result['in_the_way'] = bool(outside < TRACK_MARGIN_CM and (
+                floor['car_height'] is None or result['height_cm'] < floor['car_height'] + 1))
+        if x2 is not None and result.get('distance_from') != 'width':
+            result['width_cm'] = round(abs(x2 - x) * distance / f, 1)
+        return result
 
     @app.route('/stop', methods=['GET', 'POST'])
     def stop():

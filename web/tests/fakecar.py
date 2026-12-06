@@ -5,7 +5,7 @@ Prints one line per event: <t> <kind> <detail>
 The camera follows /control?var=framesize (frames of that size, as JPEG headers say).
 Answers N:131 (settings) with fixed values; {"N":999} makes it say {ready} (UNO restarted).
 The car reports a heading that follows its N:120 turns, and bumps into something ({blocked})
-0.2 s after a drive command with speed 77. While it drives, the camera's picture changes (a bar
+0.2 s after a drive command with speed 77, twisting by BUMP_TWIST degrees (a hit on its right side). While it drives, the camera's picture changes (a bar
 moving across), except at speed 78: then it is stuck against a wall and the picture stays the same.
 Standing still, the camera shows a small room: a chequered target 20 cm wide at x 60, y 200 cm (y along
 heading 0, x to its right), seen from where the car is. The car moves by a speed model (soft start 1 PWM
@@ -125,6 +125,8 @@ def handle_car(conn):
             log('world', '%.1f %.1f %d' % (world['x'], world['y'], heading))
         if bump_at is not None and bump_at <= time.monotonic():
             bump_at = None
+            heading = (heading + BUMP_TWIST) % 360  # hit on the right side going forward: it turns right
+            world['heading'] = heading
             log('bump')
             pending_reply += '{blocked}'
         if time.monotonic() - last_hb > 1:
@@ -164,6 +166,7 @@ SIZES = {6: (320, 240), 10: (640, 480), 11: (800, 600), 15: (1600, 1200)}
 framesize = 11
 driving = 0  # speed of the last drive command, 0: standing
 world = {'x': 0.0, 'y': 0.0, 'heading': 0}
+BUMP_TWIST = 15
 TARGET = (60.0, 200.0, 20.0, 30.0)  # x, y, width, height in cm
 FOCAL = 400 / math.tan(math.radians(30))  # 60 degrees across, 800 px
 K, P0 = 0.3, 40  # cm/s per PWM step above P0

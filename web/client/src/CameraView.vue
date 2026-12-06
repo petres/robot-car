@@ -23,6 +23,10 @@
                 <line v-for="m in floor.marks" :key="'mt' + m.d" :x1="size.w - font * 0.5" :y1="m.y" :x2="size.w"
                     :y2="m.y" />
             </g>
+            <g v-if="floor" stroke="#ff78dc" stroke-opacity="0.6" fill="none">
+                <polyline v-for="o in floor.outlines" :key="'o' + o.d"
+                    :points="`${o.xl},${o.y} ${o.xl},${o.top} ${o.xr},${o.top} ${o.xr},${o.y}`" />
+            </g>
             <g v-if="floor" fill="#00d2ff" stroke="#000" stroke-opacity="0.8" :stroke-width="Math.max(1, font / 6)"
                 paint-order="stroke">
                 <text v-for="m in floor.labels" :key="'ml' + m.d" :x="size.w - font * 0.6" :y="m.y"
@@ -54,6 +58,7 @@ const DEFAULT_FOV_DEG = 60  // as the server, when the config's "car" names no c
 const TRACK_FAR_CM = 300
 const FLOOR_MARKS_CM = [10, 15, 20, 30, 50, 100]
 const LABEL_ORDER_CM = [10, 20, 50, 100, 30, 15]
+const OUTLINE_CM = [20, 50, 100]  // the car's cross-section drawn at these distances
 
 defineProps({
     scales: { type: Boolean, default: false },
@@ -148,6 +153,9 @@ const floor = computed(() => {
             labels.push(m)
         }
     })
-    return { horizon, lines, marks, labels }
+    const carH = Number(c.height_cm || 0)
+    const outlines = carH ? marks.filter((m) => OUTLINE_CM.includes(m.d))
+        .map((m) => ({ ...m, top: horizon - f * (carH - camH) / m.d })) : []
+    return { horizon, lines, marks, labels, outlines }
 })
 </script>

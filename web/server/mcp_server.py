@@ -43,7 +43,10 @@ def tools(servo):
                'cm': {'type': 'number', 'minimum': 1, 'description': 'distance instead of seconds: at most as far as '
                       'the floor is free in the track (cm scale on the right edge of the photo)'},
                'every': {'type': 'number', 'minimum': 0.5, 'maximum': 5, 'default': 1},
-               'speed': {'type': 'integer', 'minimum': 0, 'maximum': 250, 'default': 80}, 'res': RES, 'grid': GRID},
+               'speed': {'type': 'integer', 'minimum': 0, 'maximum': 250, 'default': 80},
+               'on_hit': {'type': 'string', 'enum': ['stop', 'deflect'], 'default': 'stop',
+                          'description': 'deflect: after a hit back off, sidestep away from it and drive on'},
+               'res': RES, 'grid': GRID},
               '/drive'),
         _tool('move', 'Drive one move: a distance in cm (needs the distance calibration) or a time in ms, at most 3 s. '
               'left/right turn on the spot by time; for angles use turn.',
@@ -79,6 +82,16 @@ def tools(servo):
                'photo': PHOTO, 'grid': GRID}, '/goto', required=['x_cm', 'y_cm']),
         _tool('home', 'Drive back to the start (dead reckoning, like goto); face: then also turn the way it faced '
               'there.', {'face': {'type': 'boolean', 'default': False}, 'photo': PHOTO, 'grid': GRID}, '/home'),
+        _tool('measure', 'Where a point of a photo is, worked out from the camera geometry: direction, distance, '
+              'sideways from the car\'s middle, height above the floor, and whether it is in the car\'s way. '
+              'Mark where a thing stands on the floor (foot_y), or its width (x..x2) with its real width_cm.',
+              {'shot': {'type': 'string', 'description': 'the photo, e.g. /shots/12.jpg'},
+               'x': {'type': 'number', 'description': 'pixel column of the point'},
+               'y': {'type': 'number', 'description': 'pixel row of the point (e.g. the underside of a rail)'},
+               'foot_y': {'type': 'number', 'description': 'row where the thing touches the floor (default y)'},
+               'x2': {'type': 'number', 'description': 'other edge of the thing (for its width)'},
+               'width_cm': {'type': 'number', 'description': 'real width between x and x2: distance from size'}},
+              '/measure', required=['shot', 'x', 'y']),
         _tool('pose', 'Estimated position (x_cm, y_cm, error_cm) and heading; reset makes here the new start.',
               {'reset': {'type': 'boolean', 'default': False}}, '/pose'),
         _tool('status', 'Battery voltage, gyro heading, connection.', {}, '/status'),
