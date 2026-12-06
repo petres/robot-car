@@ -73,7 +73,7 @@ ahead (−30° … +30°; turn by the angle read there to face a thing, + is rig
 middle, and pixel positions along the bottom and left edges (to give a box for `/approach`). With the
 car's size in the config also the floor in cyan: the horizon (dashed), the car's track (two lines where its
 sides pass when it drives straight on) and floor distances in cm along the right edge (where a thing stands
-on the floor; good to about 1 m), and in pink the car's outline (its width and height) standing 20, 50 and
+on the floor; good to about 50 cm with a camera 2.5 cm high), and in pink the car's outline (its width and height) standing 20, 50 and
 100 cm ahead: what reaches into an outline would hit the car there. See "This car".
 
 `/turn` parameters:
@@ -190,8 +190,10 @@ photos when it matters.
   turn away from that side; `/drive?on_hit=deflect` does that by itself (up to 3 times per drive).
 - **Never drive farther than the floor is free**: before each leg find the first thing standing in the
   track (between the cyan lines: chair and table legs, cables), read its distance off the cm scale where it
-  touches the floor (beyond 1 m: from its size), and drive with `cm=` to stop well before it. `/drive` does
-  not stop for things in the way; it only notices a hit afterwards, if at all.
+  touches the floor (beyond about 50 cm: from its size), and drive with `cm=` to stop well before it. On a
+  glossy floor a thing's mirror image continues below it: its foot is where thing and mirror image meet, not
+  the bottom of the reflection (that reads much too near). `/drive` does not stop for things in the way; it
+  only notices a hit afterwards, if at all.
 - **Use `grid=1`** on photos: read the angle of a thing off the top scale and `/turn` by it. Anything
   on the floor between the cyan track lines is in the way; the right edge says how far (cm).
 - **Mind the width**: the car's sides are outside the picture for the first few cm; a wall at the edge

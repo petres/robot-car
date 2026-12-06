@@ -220,8 +220,9 @@ def car_section(car, model=None):
         lines.append(f'- Photos with scales (`grid`) show the floor in perspective: the horizon (dashed cyan), the car\'s track (two cyan lines on the floor '
                      'where its sides pass when it drives straight on; anything standing on the floor between them is '
                      'in the way) and floor distances in cm along the right edge: where a thing touches the floor, '
-                     'read its distance there. The camera is so low that the rows crowd towards the horizon: good '
-                     'to about 1 m, beyond that judge distances by size. Rocking while driving shifts it.')
+                     'read its distance there (on a glossy floor: where the thing meets its mirror image, not the '
+                     'bottom of the reflection). The camera is so low that the rows crowd towards the horizon: good '
+                     'to about 50 cm, beyond that judge distances by size. Rocking while driving shifts it.')
     if model is None:
         lines.append('- Distance: **not calibrated** (no config `distance`): `cm=`, `/goto`, `/home` and positions '
                      '(`pose`) are not available; judge distances from the photos.')

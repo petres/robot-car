@@ -14,7 +14,7 @@
         "length_cm": 24,
         "width_cm": 16,
         "height_cm": 10,
-        "camera_height_cm": 5.5,
+        "camera_height_cm": 2.5,
         "camera_position": "front centre",
         "camera_horizon": 0.48,
         "camera_fov_deg": 93,
