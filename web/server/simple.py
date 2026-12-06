@@ -653,15 +653,17 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
                     photos.append({'turned_deg': total, 'heading_deg': None,
                                    'url': store(settled_frame(framesize), grid=grid)})
                     photos[-1]['heading_deg'] = heading()
-                    if i == n - 1 or interrupt.is_set():
+                    if interrupt.is_set():
                         break
-                    # aim at the next multiple of 360/n, so small errors do not add up
+                    # aim at the next multiple of 360/n, so small errors do not add up; after the last photo
+                    # the rest of the circle: it ends facing the way it started
                     turned, interrupted, blocked = turn_by('right', max(1, round((i + 1) * 360 / n) - total), motor)
                     total += turned or 0
                     if interrupted or blocked:
                         break
             return jsonify({'valid': True, 'n': n, 'photos': photos, 'interrupted': interrupt.is_set(),
-                            'blocked': blocked, 'ms': round((time.monotonic() - start) * 1000)})
+                            'blocked': blocked, 'turned_deg': total, 'heading_deg': heading(),
+                            'ms': round((time.monotonic() - start) * 1000)})
         except Failed as e:
             e.data['photos'] = photos  # what it got so far
             raise
@@ -673,9 +675,18 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
         direction = request.args.get('dir', 'forward')
         if direction not in DRIVES:
             raise Failed(f'dir must be one of {", ".join(DRIVES)} (use /turn to turn on the spot), got {direction!r}')
-        seconds = float_arg('s', DEFAULT_DRIVE_S, MIN_DRIVE_S, MAX_DRIVE_S)
         every = float_arg('every', DEFAULT_EVERY, MIN_EVERY, MAX_EVERY)
         speed = int_arg('speed', DEFAULT_DRIVE_SPEED, 0, MAX_SPEED)
+        cm = float_arg('cm', None, 1, 1000)
+        if cm is not None:  # as far as the floor is free, read off the photo's scales
+            require_model('cm=')
+            seconds = ms_for_cm(cm, direction, speed) / 1000
+            if seconds > MAX_DRIVE_S:
+                raise Failed(f'{cm:g} cm takes {seconds:.1f} s at speed {speed}, at most {MAX_DRIVE_S} s: drive '
+                             'less far, or faster')
+            seconds = max(MIN_DRIVE_S, seconds)
+        else:
+            seconds = float_arg('s', DEFAULT_DRIVE_S, MIN_DRIVE_S, MAX_DRIVE_S)
         framesize = resolution()
         grid = flag('grid')
         taking()

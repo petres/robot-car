@@ -19,8 +19,8 @@ right in the answers.
 | `GET /photo?res=medium&grid=1` | a picture taken just now (JPEG), from the camera at the front of the car; right after a move it waits until the car has rested for 0.7 s, so the picture is sharp. `res`, `grid`: see below. It is also kept: the header `X-Shot` names it (for `/approach`) |
 | `GET /move?dir=forward&ms=500&speed=100` | drive, then stop. Answers when the car has stopped. |
 | `GET /turn?dir=left&deg=90` | turn on the spot by an angle, measured by the car's gyro. Answers when done. |
-| `GET /scan?n=8` | look around: `n` photos (2 to 12), turning right by 360/`n` degrees between them |
-| `GET /drive?dir=forward&s=4&every=1` | drive slowly for `s` seconds, taking a photo every `every` seconds on the way; the way to explore |
+| `GET /scan?n=8` | look around: `n` photos (2 to 12), turning right by 360/`n` degrees between them, and on to the start direction after the last (it ends facing the way it started; `heading_deg` in the answer) |
+| `GET /drive?dir=forward&s=4&every=1` | drive slowly for `s` seconds (or `cm` far, with the distance calibration), taking a photo every `every` seconds on the way; the way to explore |
 | `GET /approach?shot=/shots/12.jpg&box=410,220,470,300` | drive up to a thing marked in a photo: turns towards it and steps closer, following it from photo to photo |
 | `GET /goto?x_cm=50&y_cm=120` | drive to a position (cm from the start), by dead reckoning; needs the distance calibration |
 | `GET /home` | drive back to the start (`face=1`: and turn the way it faced there) |
@@ -182,6 +182,10 @@ photos when it matters.
 
 - **Explore with `/drive`**: drive slowly (speed 70–100) for 3–5 s with a photo every second, look at
   the photos, then decide. That covers ground much faster than a photo after every short `/move`.
+- **Never drive farther than the floor is free**: before each leg find the first thing standing in the
+  track (between the cyan lines: chair and table legs, cables), read its distance off the cm scale where it
+  touches the floor (beyond 1 m: from its size), and drive with `cm=` to stop well before it. `/drive` does
+  not stop for things in the way; it only notices a hit afterwards, if at all.
 - **Use `grid=1`** on photos: read the angle of a thing off the top scale and `/turn` by it. Anything
   on the floor between the cyan track lines is in the way; the right edge says how far (cm).
 - **Mind the width**: the car's sides are outside the picture for the first few cm; a wall at the edge

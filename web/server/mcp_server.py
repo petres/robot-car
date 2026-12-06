@@ -39,6 +39,8 @@ def tools(servo):
               'way and a sharp one after stopping. The way to explore. Stops early when blocked or stuck.',
               {'dir': {'type': 'string', 'enum': DRIVE_DIRS, 'default': 'forward'},
                's': {'type': 'number', 'minimum': 0.5, 'maximum': 10, 'default': 4, 'description': 'seconds'},
+               'cm': {'type': 'number', 'minimum': 1, 'description': 'distance instead of seconds: at most as far as '
+                      'the floor is free in the track (cm scale on the right edge of the photo)'},
                'every': {'type': 'number', 'minimum': 0.5, 'maximum': 5, 'default': 1},
                'speed': {'type': 'integer', 'minimum': 0, 'maximum': 250, 'default': 80}, 'res': RES, 'grid': GRID},
               '/drive', defaults={'res': 'low'}),
@@ -54,8 +56,8 @@ def tools(servo):
               {'dir': {'type': 'string', 'enum': ['left', 'right']},
                'deg': {'type': 'integer', 'minimum': 1, 'maximum': 360},
                'photo': PHOTO, 'res': RES, 'grid': GRID}, '/turn', required=['dir', 'deg']),
-        _tool('scan', 'Look around: n photos, turning right by 360/n degrees between them (slow: ~20 s for 8). For '
-              'when you are lost.', {'n': {'type': 'integer', 'minimum': 2, 'maximum': 12, 'default': 8},
+        _tool('scan', 'Look around: n photos, turning right by 360/n degrees between them and back to the start '
+              'direction at the end (slow: ~20 s for 8). For when you are lost.', {'n': {'type': 'integer', 'minimum': 2, 'maximum': 12, 'default': 8},
                                      'res': RES, 'grid': GRID}, '/scan', defaults={'res': 'low'}),
         _tool('approach', 'Drive up to a thing you marked in a photo taken at rest (look, or a move/turn photo, the '
               'last photo of drive), following it from photo to photo: turns towards it and steps closer until it '

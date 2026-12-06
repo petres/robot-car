@@ -353,6 +353,8 @@ try:
           == [0, 89, 179, 269] and [(x['heading_deg'] - r['photos'][0]['heading_deg']) % 360 for x in r['photos']]
           == [0, 89, 179, 269] and ok_photos,
           f'{dt:.1f}s {r}')
+    check('/scan: ends facing the way it started', min((r.get('heading_deg', 99) - r['photos'][0]['heading_deg']) % 360,
+                                                       (r['photos'][0]['heading_deg'] - r.get('heading_deg', 99)) % 360) <= 3, r)
     # the UNO's LED
     n = fake_log().count(' cmd ')
     r = requests.get(API + '/led', params={'color': '#00ff00'}, timeout=5).json()
@@ -454,6 +456,13 @@ try:
     check('/move?cm=500: too far for one move', r.status_code == 400 and '/goto' in r.json()['error'], r.text)
     r = requests.get(API + '/move', params={'dir': 'left', 'cm': 5}, timeout=10)
     check('/move?cm= with a turn on the spot refused', r.status_code == 400, r.text)
+    x0, y0, _ = world()
+    r = requests.get(API + '/drive', params={'cm': 40, 'speed': 100, 'every': 1}, timeout=30).json()
+    x1, y1, _ = world()
+    check('/drive?cm=40: drives about 40 cm, with photos', abs(math.hypot(x1 - x0, y1 - y0) - 40) < 8
+          and abs(r.get('cm', 0) - 40) < 8 and len(r.get('photos', [])) >= 2, r)
+    r = requests.get(API + '/drive', params={'cm': 900, 'speed': 60}, timeout=10)
+    check('/drive?cm=900: too far for one drive', r.status_code == 400, r.text)
     # mark the target in a photo, then /approach it
     shot, img = None, None
     for _ in range(5):
