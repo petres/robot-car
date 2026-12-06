@@ -94,22 +94,44 @@ def ask(llm, model, key, jpeg, text):
     return plan
 
 
-def remembered(pose, memory, near_cm=25):
-    """Free distances measured earlier from about here, by direction relative to the current heading."""
+def remembered_bins(pose, memory, near_cm=25):
+    """{direction relative to the current heading (15° steps): smallest free cm} measured from about here."""
     x, y, h = pose.get('x_cm'), pose.get('y_cm'), pose.get('heading')
-    if x is None or h is None:
-        return ''
     bins = {}
+    if x is None or h is None:
+        return bins
     for mx, my, mh, free in memory:
         if math.hypot(mx - x, my - y) > near_cm:
             continue
         for deg, cm in free.items():
             rel = round(((mh + deg - h + 180) % 360 - 180) / 15) * 15
             bins[rel] = min(cm, bins.get(rel, cm))
+    return bins
+
+
+def remembered(pose, memory, near_cm=25):
+    """Free distances measured earlier from about here, as text for the model."""
+    bins = remembered_bins(pose, memory, near_cm)
     if not bins:
         return ''
     return ('Measured earlier from about here (all directions around the car, degrees from the current heading: cm): '
             + ', '.join(f'{k:+d}°: {bins[k]}' for k in sorted(bins)) + '. Directions not listed are unknown.\n')
+
+
+def better_turn(turn, bins, blocked_cm=25, open_cm=40):
+    """If turn faces a direction measured blocked from here: the nearest measured open direction, else the nearest
+    direction not measured yet (None: keep the turn)."""
+    near = [cm for rel, cm in bins.items() if abs((rel - turn + 180) % 360 - 180) <= 10]
+    if not near or min(near) >= blocked_cm:
+        return None
+
+    def gap(rel):
+        return abs((rel - turn + 180) % 360 - 180)
+    good = [rel for rel, cm in bins.items() if cm >= open_cm]
+    if good:
+        return min(good, key=gap)
+    unknown = [rel for rel in range(-180, 180, 30) if all(abs((rel - b + 180) % 360 - 180) > 20 for b in bins)]
+    return min(unknown, key=gap) if unknown else None
 
 
 def measure(jpeg, cam, half):
@@ -194,6 +216,11 @@ def main():
             continue
         t2 = time.time()
         turn = plan['turn_deg']
+        override = better_turn(turn, remembered_bins(pose, memory))
+        if override is not None and override != turn:
+            plan['model_turn_deg'] = turn
+            turn = plan['turn_deg'] = max(-180, min(180, override))
+            plan['cm'] = max(plan['cm'], 40)
         free_way = None
         if abs(turn) <= REMEASURE_DEG:
             f = freespace.free_along(res, cam, turn, half)
@@ -232,7 +259,8 @@ def main():
             else:
                 shot = shot_of(car, moved)
         hit = moved.get('blocked') or moved.get('stuck')
-        result = (f"turned {turn:+d}°, {note}, drove {moved.get('cm', 0)} of {plan['cm']} cm"
+        result = ((f"(the model wanted {plan['model_turn_deg']:+d}°, measured blocked from here) " if 'model_turn_deg' in plan else '')
+                  + f"turned {turn:+d}°, {note}, drove {moved.get('cm', 0)} of {plan['cm']} cm"
                   + (' -> HIT something, backed off 12 cm' if hit else ''))
         history.append(f"{n}: saw: {plan.get('see', '')[:140]} -> {result}")
         rec = {'n': n, 't': round(t0, 1), 'pose': pose, 'free': free, 'plan': plan, 'turned': turned,
