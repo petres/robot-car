@@ -85,7 +85,8 @@ First used on car 2 on 2026-12-03 (about 15 s for backup, write and verify).
     2.7 s. Free driving: course error at most 6.5°, jolts usually up to 1.8 g but once 3.8 g (cause
     unknown), so the impact check stays off. Less vibration while pushing is real but too weak to
     tell (free driving has quiet stretches too). Car 2 (2026-12-04 night): free driving 0.6 g,
-    cushion 0.4 g.
+    cushion 0.4 g. Car 1 (rc1) 2026-12-06 night, blind driving in the dark at speed 130 with 2.4 g:
+    15 impact stops and 8 push stops; since then rc1's config sets `impact_g` 2.4.
 - **Gyro trim and gain:** at start the chip's own z offset register (0x17/0x18) is set so that the reading
   at rest is 0 (or the target from `N:125`). Car 2's chip (ID 0x68, looks genuine) read +11 °/s at rest and
   only about 1/5.8 of the real rotation, in both directions and every range: a "90°" turn went about 520°.

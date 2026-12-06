@@ -61,7 +61,7 @@
         "gyro_sign": 1,
         "push_deg": 10,
         "push_ms": 400,
-        "impact_g": 0
+        "impact_g": 2.4
     },
     "deadman_ms": 1000,
     "log_dir": "/logs",
