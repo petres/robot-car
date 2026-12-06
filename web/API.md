@@ -202,8 +202,10 @@ photos when it matters.
 - **Near obstacles go slowly and briefly**: the camera sees nothing closer than a few cm, and a
   head-on hit is noticed only after a while (`stuck`, not `blocked`). If two photos in a row look the
   same although the car drove, it is stuck: back off.
-- **Dark rooms**: photos get noisy and things show mainly by bright colours or lights; `res=high`
-  gets darker, not better, so stay at `medium` or `low` there.
+- **Dark rooms**: photos get noisy and things show mainly by bright colours or lights. Stay at
+  `medium` (the default): `low` comes out about 3 times darker in dim light (measured on rc1), `high`
+  darker too. The foot of a thing (where it touches the floor) often vanishes in the dark: then judge
+  its distance by its size.
 - **Errors**: a 503 during a move usually means the camera board restarted (the battery sagged when
   the motors started); the car has stopped. Wait a few seconds and repeat. `battery_v` in `/status`
   below about 7 V makes that more likely, and the car slower.
@@ -218,7 +220,7 @@ curl -s 'http://127.0.0.1:8888/turn?dir=left&deg=45'      # turn 45 degrees left
 curl -s 'http://127.0.0.1:8888/move?dir=forward&ms=800&speed=120&photo=1'
 curl -s 'http://127.0.0.1:8888/shots/1.jpg' -o photo.jpg  # the photo taken after the move
 curl -s 'http://127.0.0.1:8888/scan?n=8'                  # look around
-curl -s 'http://127.0.0.1:8888/drive?s=4&res=low'         # drive slowly 4 s, a photo every second
+curl -s 'http://127.0.0.1:8888/drive?s=4'                # drive slowly 4 s, a photo every second
 curl -sD- 'http://127.0.0.1:8888/photo?grid=1' -o p.jpg   # photo with scales; X-Shot: /shots/7.jpg
 curl -s 'http://127.0.0.1:8888/approach?shot=/shots/7.jpg&box=410,220,470,300'  # drive up to it
 curl -s 'http://127.0.0.1:8888/home'                      # back to the start (distance calibration)

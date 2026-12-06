@@ -19,7 +19,8 @@ PROTOCOL_VERSIONS = ('2025-06-18', '2025-03-26', '2024-11-05')
 SERVER_INFO = {'name': 'robot-car', 'version': '1.0'}
 
 RES = {'type': 'string', 'enum': ['low', 'medium', 'high'],
-       'description': 'photo resolution: low 640x480, medium 800x600, high 1600x1200 (slower, darker in dim light)'}
+       'description': 'photo resolution: medium 800x600 (default, the brightest), low 640x480 (much darker in dim light), '
+                      'high 1600x1200 (slower, darker in dim light)'}
 GRID = {'type': 'boolean', 'default': True,
         'description': 'draw scales on the photos: degrees from straight ahead along the top, pixels along the edges'}
 PHOTO = {'type': 'boolean', 'default': True, 'description': 'take a sharp photo when the car has stopped'}
@@ -43,7 +44,7 @@ def tools(servo):
                       'the floor is free in the track (cm scale on the right edge of the photo)'},
                'every': {'type': 'number', 'minimum': 0.5, 'maximum': 5, 'default': 1},
                'speed': {'type': 'integer', 'minimum': 0, 'maximum': 250, 'default': 80}, 'res': RES, 'grid': GRID},
-              '/drive', defaults={'res': 'low'}),
+              '/drive'),
         _tool('move', 'Drive one move: a distance in cm (needs the distance calibration) or a time in ms, at most 3 s. '
               'left/right turn on the spot by time; for angles use turn.',
               {'dir': {'type': 'string', 'enum': DRIVE_DIRS + ['left', 'right']},
@@ -58,7 +59,7 @@ def tools(servo):
                'photo': PHOTO, 'res': RES, 'grid': GRID}, '/turn', required=['dir', 'deg']),
         _tool('scan', 'Look around: n photos, turning right by 360/n degrees between them and back to the start '
               'direction at the end (slow: ~20 s for 8). For when you are lost.', {'n': {'type': 'integer', 'minimum': 2, 'maximum': 12, 'default': 8},
-                                     'res': RES, 'grid': GRID}, '/scan', defaults={'res': 'low'}),
+                                     'res': RES, 'grid': GRID}, '/scan'),
         _tool('approach', 'Drive up to a thing you marked in a photo taken at rest (look, or a move/turn photo, the '
               'last photo of drive), following it from photo to photo: turns towards it and steps closer until it '
               'fills `width` of the picture, or until it is `cm` away (with its real width `size_cm`).',
