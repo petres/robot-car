@@ -36,13 +36,14 @@ MIN_BATTERY_V = 7.0
 DARK = 28  # mean brightness of a photo (0..255, scales included) below which the car backs off by itself
 KEEP_CLEAR_CM = 15  # never drive closer than this to what the motion measured straight ahead
 SAME_WAY_DEG = 15  # a turn up to this keeps the measurement valid
+PROBE_CM = 20  # after a bigger turn (nothing measured that way yet): drive this far first, measure, then the rest
 FLAT = 16  # contrast (std) above the horizon below which the photo shows only a blurred surface right in front
 
 PROMPT = """You steer a small robot car (24 cm long, 16 cm wide, 10 cm high) exploring a flat. Its camera is
-2.5 cm above the floor. The photo has scales: yellow degrees along the top (angle from the car's heading; turn by
+{camera_cm} cm above the floor. The photo has scales: yellow degrees along the top (angle from the car's heading; turn by
 that angle to face a thing), a dashed yellow line = straight ahead, the cyan horizon line, two cyan lines on the
 floor = the car's track (anything standing between them is in the way), cyan floor distances in cm on the right
-(only reliable up to about 50 cm; farther away judge distance by size: a door is 80 cm wide, a chair seat 40 cm).
+(reliable up to about {reliable_cm} cm; farther away judge distance by size: a door is 80 cm wide, a chair seat 40 cm).
 On the glossy floor things are mirrored: their foot is where thing and reflection meet.
 
 Goal: see as much of the flat as possible. Prefer open floor leading to places not seen yet (doors, corridors,
@@ -69,6 +70,14 @@ class Car:
     def __init__(self, car, api=None):
         self.api = api
         self.port = PORTS[car]
+
+    def connect(self):
+        if self.api:
+            urllib.request.urlopen(urllib.request.Request(self.api.rstrip('/') + '/connect', b'', method='POST'),
+                                   timeout=30).read()
+        else:
+            subprocess.run(['ssh', 'apps.pepi', f"curl -s -m 20 -X POST 127.0.0.1:{self.port}/api/connect"],
+                           capture_output=True, timeout=60)
 
     def get(self, path, raw=False, timeout=60):
         if self.api:
@@ -104,14 +113,20 @@ def visited_by_direction(pose, visited):
     return 'Places already visited, by direction from the heading (within 2.5 m): ' + '; '.join(parts) + '.\n'
 
 
-def ask(llm, model, key, jpeg, history, pose, visited):
+def shot_of(car, answer):
+    """The plain photo a move or turn answer points to (None without one)."""
+    url = answer.get('photo')
+    return car.get(url.split('/api/', 1)[-1].lstrip('/'), raw=True) if url else None
+
+
+def ask(llm, model, key, jpeg, history, pose, visited, prompt=PROMPT):
     notes = '\n'.join(history[-8:]) or '(first step)'
     text = (f'Position (dead reckoning, cm): x {pose.get("x_cm")}, y {pose.get("y_cm")}, heading {pose.get("heading")}°.\n'
             + visited_by_direction(pose, visited) +
             f'Last steps:\n{notes}\n\nWhere next? Prefer directions marked new.')
     body = {'model': model, 'max_tokens': 400, 'temperature': 0.3,
             'chat_template_kwargs': {'enable_thinking': False},
-            'messages': [{'role': 'system', 'content': PROMPT},
+            'messages': [{'role': 'system', 'content': prompt},
                          {'role': 'user', 'content': [
                              {'type': 'image_url',
                               'image_url': {'url': 'data:image/jpeg;base64,' + base64.b64encode(jpeg).decode()}},
@@ -157,14 +172,24 @@ def main():
     xc = width_px / 2 - focal * math.tan(math.radians(float(g.get('camera_yaw_deg', 0) or 0)))
     yh = float(g.get('camera_horizon', 0.5)) * height_px
     half_width = float(g.get('width_cm', 16)) / 2
+    camera_cm = float(g.get('camera_height_cm', 2.5))
+    reliable = int(round(camera_cm * focal / 6 / 10) * 10)  # where 1 cm of distance is still ~a pixel row: rows 6 px apart per 10 %
+    prompt = PROMPT.replace('{camera_cm}', f'{camera_cm:g}').replace('{reliable_cm}', str(max(50, min(150, reliable))))
     pool = ThreadPoolExecutor(2)
     last_raw = None  # a plain photo taken here, facing this way (before the next turn)
     measuring = None  # future: free_ahead from the last move
     for n in range(a.steps):
         st = car.get('status')
-        if not st.get('is_connected'):
-            print('car not connected (POST /api/connect on the server)', flush=True)
-            break
+        if not st.get('is_connected') or not st.get('is_alive'):
+            print(f'{n}: car not connected: reconnecting', flush=True)
+            time.sleep(3)
+            car.connect()
+            time.sleep(4)
+            st = car.get('status')
+            if not st.get('is_connected'):
+                print('car still not connected: stop', flush=True)
+                break
+            last_raw, measuring = None, None
         v = st.get('battery_v')
         if v and v < MIN_BATTERY_V:
             print(f'battery {v} V: stop', flush=True)
@@ -192,7 +217,7 @@ def main():
         if pose.get('x_cm') is not None:
             visited.append((pose['x_cm'], pose['y_cm']))
         t1 = time.time()
-        asking = pool.submit(ask, a.llm, a.model, key, shot, history, pose, visited)
+        asking = pool.submit(ask, a.llm, a.model, key, shot, history, pose, visited, prompt)
         ahead = None
         if measuring is not None:
             try:
@@ -218,22 +243,45 @@ def main():
             r = car.get(f"turn?dir={'right' if plan['turn_deg'] > 0 else 'left'}&deg={abs(plan['turn_deg'])}"
                         '&speed=200&photo=1')
             turned = r.get('turned')
-            before_raw = car.get(r['photo'].split('/api/', 1)[-1].lstrip('/'), raw=True) if r.get('photo') else None
+            before_raw = shot_of(car, r)
         moved = {}
         measuring, last_raw = None, before_raw
-        if plan['cm'] >= 3:
+        leg_cm, after_photo = 0.0, None  # the last straight leg: from before_raw to after_photo
+        measured_way = ahead and ahead.get('ahead_cm') is not None and abs(plan['turn_deg']) <= SAME_WAY_DEG
+        if plan['cm'] > PROBE_CM + 5 and not measured_way:
+            # nothing measured this way yet: probe first, then drive the rest only as far as the probe says is free
+            first = car.get(f"move?dir=forward&cm={PROBE_CM}&speed={SPEED}&photo=1")
+            moved = dict(first)
+            if not (first.get('blocked') or first.get('stuck')):
+                probe_raw = shot_of(car, first)
+                probe = None
+                if before_raw and probe_raw and (first.get('cm') or 0) >= 5:
+                    probe = free_ahead(before_raw, probe_raw, first['cm'], xc, yh, focal, half_width)
+                rest = plan['cm'] - (first.get('cm') or 0)
+                if probe and probe.get('ahead_cm') is not None:
+                    rest = min(rest, probe['ahead_cm'] - KEEP_CLEAR_CM)
+                    capped += f" (probe after {first.get('cm')} cm: {probe['ahead_cm']} cm free)"
+                if rest >= 5:
+                    second = car.get(f"move?dir=forward&cm={rest:.0f}&speed={SPEED}&photo=1")
+                    moved = dict(second, cm=round((second.get('cm') or 0) + (first.get('cm') or 0), 1))
+                    before_raw, leg_cm, after_photo = probe_raw, second.get('cm') or 0, second
+                else:
+                    leg_cm, after_photo = first.get('cm') or 0, first
+        elif plan['cm'] >= 3:
             moved = car.get(f"move?dir=forward&cm={plan['cm']}&speed={SPEED}&photo=1")
-            after_raw = car.get(moved['photo'].split('/api/', 1)[-1].lstrip('/'), raw=True) if moved.get('photo') else None
+            leg_cm, after_photo = moved.get('cm') or 0, moved
+        if moved.get('blocked') or moved.get('stuck'):
+            car.get(f'move?dir=backward&cm=12&speed={SPEED}')
+            last_raw = None
+        elif after_photo is not None:
+            after_raw = shot_of(car, after_photo)
             last_raw = after_raw
-            if moved.get('blocked') or moved.get('stuck'):
-                car.get(f'move?dir=backward&cm=8&speed={SPEED}')
-                last_raw = None
-            elif before_raw and after_raw and (moved.get('cm') or 0) >= 5:
-                measuring = pool.submit(free_ahead, before_raw, after_raw, moved['cm'], xc, yh, focal, half_width)
+            if before_raw and after_raw and leg_cm >= 5:
+                measuring = pool.submit(free_ahead, before_raw, after_raw, leg_cm, xc, yh, focal, half_width)
         hit = (moved.get('hit') or {}).get('side') if moved.get('blocked') else None
         seen_ahead = f", measured free ahead before: {ahead.get('ahead_cm')} cm" if ahead else ''
         result = (f"turned {plan['turn_deg']:+d}°, drove {moved.get('cm', 0)} of {plan['cm']} cm{capped}{seen_ahead}"
-                  + (f', HIT on the {hit or "front"} (backed off 8 cm)' if moved.get('blocked') else '')
+                  + (f', HIT on the {hit or "front"} (backed off 12 cm)' if moved.get('blocked') else '')
                   + (', STUCK (backed off)' if moved.get('stuck') else ''))
         history.append(f"{n}: saw: {plan.get('see', '')[:160]}; first in the way: {plan.get('first_in_way', '?')} -> {result}")
         rec = {'n': n, 't': round(t0, 1), 'pose': pose, 'plan': plan, 'turned': turned, 'move': moved, 'ahead': ahead,

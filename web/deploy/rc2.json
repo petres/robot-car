@@ -7,19 +7,19 @@
         "port": 81,
         "path": "stream",
         "control_port": 80,
-        "rotate180": true
+        "rotate180": false
     },
     "servo": true,
     "car": {
         "length_cm": 24,
         "width_cm": 16,
         "height_cm": 10,
-        "camera_height_cm": 2.5,
+        "camera_height_cm": 9.5,
         "camera_position": "front centre",
-        "camera_horizon": 0.48,
+        "camera_horizon": 0.387,
         "camera_fov_deg": 93,
         "camera_offset_cm": 0,
-        "camera_yaw_deg": -8
+        "camera_yaw_deg": -13
     },
     "line_sensor": false,
     "distance": {
