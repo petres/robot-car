@@ -94,6 +94,7 @@ DEFAULT_APPROACH_SPEED = 80
 # driving (without size_cm), or APPROACH_NOT_CLOSER_STEPS steps (without the calibration). The tracker sees
 # sizes only in steps of about 10 %, so a far thing does not grow visibly on one short step.
 APPROACH_GROWN, APPROACH_EXPECTED = 1.05, 1.25
+APPROACH_MAX_STEP_SHARE = 0.22  # a step closes at most this share of the distance (the thing grows <= 1.28 x)
 APPROACH_NOT_CLOSER_CM, APPROACH_NOT_CLOSER_STEPS = 100, 4
 
 
@@ -887,7 +888,8 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
                     else:
                         if model is not None and away is not None:
                             goal = stop_cm if stop_cm is not None else size_cm * focal_px / (width_share * width)
-                            step_cm = max(3.0, min(60.0, 0.6 * (away - goal)))
+                            # at most ~1.3 times bigger after the step: the tracker looks for up to 1.35
+                            step_cm = max(3.0, min(60.0, 0.6 * (away - goal), APPROACH_MAX_STEP_SHARE * away))
                             ms = min(MAX_MS, ms_for_cm(step_cm, 'forward', speed))
                         else:  # no distance: steps by how far it still has to grow
                             share = seen / (width_share * width)
