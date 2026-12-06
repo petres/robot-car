@@ -69,7 +69,10 @@ move, means the car is stuck.
 
 `grid=1` (for every photo): scales drawn on the photo: along the top edge the angle from straight
 ahead (−30° … +30°; turn by the angle read there to face a thing, + is right), a dashed line down the
-middle, and pixel positions along the bottom and left edges (to give a box for `/approach`).
+middle, and pixel positions along the bottom and left edges (to give a box for `/approach`). With the
+car's size in the config also the floor in cyan: the horizon (dashed), the car's track (two lines where its
+sides pass when it drives straight on) and floor distances in cm along the right edge (where a thing stands
+on the floor; good to about 1 m), see "This car".
 
 `/turn` parameters:
 
@@ -131,10 +134,11 @@ It turns towards the thing when it is more than 4° off centre, otherwise steps 
 `size_cm` and the calibration, else by its size in the picture), takes a photo after each step and finds the
 thing again (it may reach out of the picture, at least half of it must stay in). Ends with `reason`:
 `reached`, `too_close` (it reaches below the picture or fills it), `lost` (not found again: look and mark
-it anew), `stuck` (the picture did not change on a step: pushing against something), `not_closer` (two
-steps in a row and the box did not grow as it should: it follows something else, e.g. a plain wall or door;
-look and mark it anew, preferably with some detail in the box), `blocked`, `interrupted` (`/stop`),
-`timeout` (90 s) or `max_steps` (25).
+it anew), `stuck` (the picture did not change on a step: pushing against something), `not_closer` (the
+box did not grow although the car drove closer: by a quarter with `size_cm`, else over 1 m; it follows
+something else, e.g. a plain wall or door: look and mark it anew, preferably with some detail in the box), `blocked`, `interrupted` (`/stop`),
+`timeout` (90 s) or `max_steps` (25). It drives straight at the thing and does not steer around
+obstacles: check the way in the photo first (chair and table legs!).
 
 Answer: `{"valid": true, "reached": true, "reason": "reached", "box": [300, 120, 520, 330], "photo":
 "/shots/31.jpg", "steps": [{"turned": 15, "box": [...]}, {"ms": 900, "cm": 12.1, "box": [...]}, ...],
@@ -178,7 +182,10 @@ photos when it matters.
 
 - **Explore with `/drive`**: drive slowly (speed 70–100) for 3–5 s with a photo every second, look at
   the photos, then decide. That covers ground much faster than a photo after every short `/move`.
-- **Use `grid=1`** on photos: read the angle of a thing off the top scale and `/turn` by it.
+- **Use `grid=1`** on photos: read the angle of a thing off the top scale and `/turn` by it. Anything
+  on the floor between the cyan track lines is in the way; the right edge says how far (cm).
+- **Mind the width**: the car's sides are outside the picture for the first few cm; a wall at the edge
+  of the picture low down already touches it. Keep things outside the track lines.
 - **Drive to things with `/approach`**: mark the thing with a box in a photo; the server turns and steps
   towards it by itself, much faster than turn, move, photo by hand. When it says `lost`, look and mark it
   again.

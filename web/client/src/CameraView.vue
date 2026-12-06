@@ -13,6 +13,21 @@
                     stroke-opacity="0.8" />
                 <line v-for="y in rows" :key="'r' + y" x1="0" :y1="y" :x2="font * 0.5" :y2="y" stroke-opacity="0.8" />
             </g>
+            <g v-if="floor" stroke="#00d2ff">
+                <line x1="0" :y1="floor.horizon" :x2="size.w" :y2="floor.horizon" stroke-opacity="0.45"
+                    :stroke-dasharray="`${font * 0.4} ${font * 0.6}`" />
+                <line v-for="(l, i) in floor.lines" :key="'t' + i" :x1="l[0]" :y1="l[1]" :x2="l[2]" :y2="l[3]"
+                    stroke-opacity="0.75" :stroke-width="line + 1" />
+                <line v-for="m in floor.marks" :key="'m' + m.d" :x1="Math.max(0, m.xl)" :y1="m.y"
+                    :x2="Math.min(size.w, m.xr)" :y2="m.y" stroke-opacity="0.45" />
+                <line v-for="m in floor.marks" :key="'mt' + m.d" :x1="size.w - font * 0.5" :y1="m.y" :x2="size.w"
+                    :y2="m.y" />
+            </g>
+            <g v-if="floor" fill="#00d2ff" stroke="#000" stroke-opacity="0.8" :stroke-width="Math.max(1, font / 6)"
+                paint-order="stroke">
+                <text v-for="m in floor.labels" :key="'ml' + m.d" :x="size.w - font * 0.6" :y="m.y"
+                    text-anchor="end" dominant-baseline="middle">{{ m.d }} cm</text>
+            </g>
             <g fill="#ffe600" stroke="#000" stroke-opacity="0.8" :stroke-width="Math.max(1, font / 6)"
                 paint-order="stroke">
                 <text v-for="t in degreeLabels" :key="'l' + t.deg" :x="t.x" :y="font" text-anchor="middle"
@@ -29,12 +44,16 @@
 <script setup>
 // The live camera picture, optionally with the same scales the server draws on photos for agents (grid=1):
 // degrees from straight ahead along the top, pixel positions (of the stream's picture) along the bottom and
-// left edges, and a dashed centre line.
+// left edges, a dashed centre line, and (with the car's width and camera height in the config) the floor in
+// perspective: horizon, the car's track, floor distances in cm on the right (as server/overlay.py floor_view).
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 
 import axios from 'axios'
 
 const DEFAULT_FOV_DEG = 60  // as the server, when the config's "car" names no camera_fov_deg
+const TRACK_FAR_CM = 300
+const FLOOR_MARKS_CM = [10, 15, 20, 30, 50, 100]
+const LABEL_ORDER_CM = [10, 20, 50, 100, 30, 15]
 
 defineProps({
     scales: { type: Boolean, default: false },
@@ -45,6 +64,7 @@ defineProps({
 const img = ref(null)
 const size = ref(null)  // the stream picture's own size in pixels (changes with the resolution)
 const fov = ref(DEFAULT_FOV_DEG)
+const car = ref(null)  // GET /api/car: sizes in cm, camera geometry
 
 let timer = null
 const measure = () => {
@@ -56,7 +76,10 @@ const measure = () => {
 
 onMounted(() => {
     axios.get('/api/car')
-        .then((response) => { fov.value = Number(response.data.camera_fov_deg) || DEFAULT_FOV_DEG })
+        .then((response) => {
+            car.value = response.data
+            fov.value = Number(response.data.camera_fov_deg) || DEFAULT_FOV_DEG
+        })
         .catch(() => {})
     measure()
     timer = setInterval(measure, 1000)
@@ -93,4 +116,38 @@ const steps = (length) => {
 }
 const columns = computed(() => steps(size.value.w))
 const rows = computed(() => steps(size.value.h))
+
+const floor = computed(() => {
+    const c = car.value
+    if (!c || !c.width_cm || !c.camera_height_cm) {
+        return null
+    }
+    const { w, h } = size.value
+    const f = w / 2 / Math.tan((fov.value / 2 * Math.PI) / 180)
+    const camH = Number(c.camera_height_cm)
+    const offset = Number(c.camera_offset_cm || 0)
+    const left = -c.width_cm / 2 - offset
+    const right = c.width_cm / 2 - offset
+    const horizon = Number(c.camera_horizon ?? 0.5) * h
+    const near = camH * f / (h - horizon)
+    const lines = [left, right].map((side) => {
+        let d0 = near
+        let x0 = w / 2 + f * side / d0
+        if (x0 < 0 || x0 > w) {  // enters the picture through its side edge, farther away
+            d0 = f * Math.abs(side) / (w / 2)
+            x0 = side < 0 ? 0 : w
+        }
+        return [x0, horizon + f * camH / d0, w / 2 + f * side / TRACK_FAR_CM, horizon + f * camH / TRACK_FAR_CM]
+    })
+    const marks = FLOOR_MARKS_CM.filter((d) => d > near)
+        .map((d) => ({ d, y: horizon + f * camH / d, xl: w / 2 + f * left / d, xr: w / 2 + f * right / d }))
+    const labels = []
+    LABEL_ORDER_CM.forEach((d) => {
+        const m = marks.find((m) => m.d === d)
+        if (m && m.y <= h - font.value * 1.4 && labels.every((o) => Math.abs(o.y - m.y) >= font.value)) {
+            labels.push(m)
+        }
+    })
+    return { horizon, lines, marks, labels }
+})
 </script>

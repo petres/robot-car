@@ -429,6 +429,19 @@ try:
           and r.headers.get('X-Shot', '').startswith('/shots/'), r.headers)
     raw = requests.get(API + '/photo', timeout=10).content
     check('/photo?grid=1: scales drawn on it', img is not None and r.content != raw)
+    # the floor in perspective (drawn() falls back to the plain photo on errors, so check the overlay directly)
+    import overlay
+    horizon, lines, marks = overlay.floor_view(640, 480, 60, {'left': -8, 'right': 8, 'camera_height': 2,
+                                                               'horizon': 0.625})
+    f = overlay.focal(640, 60)
+    rows = {d: y for d, y, _, _ in marks}
+    check('floor view: horizon, track lines entering through the side edges, 50 cm row = horizon + F*2/50',
+          horizon == 300 and lines[0][0] == 0 and lines[1][0] == 640 and abs(rows[50] - (300 + f * 2 / 50)) < 0.01
+          and all(xl < 320 < xr for _, _, xl, xr in marks), (horizon, lines, marks))
+    plain = io_module.BytesIO()
+    Image.new('RGB', (640, 480), (90, 90, 90)).save(plain, 'JPEG')
+    drawn = overlay.annotate(plain.getvalue(), 60, grid=True, floor={'left': -8, 'right': 8, 'camera_height': 2})
+    check('floor view drawn on a photo', drawn != overlay.annotate(plain.getvalue(), 60, grid=True))
     r = requests.get(API + '/', timeout=5)
     check('docs at /: distance calibration listed', 'Distance: calibrated from 6 measured moves' in r.text,
           r.text[r.text.find('- Distance'):][:200])

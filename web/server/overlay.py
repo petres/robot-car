@@ -1,5 +1,7 @@
 """Scales drawn onto photos for agents (grid=1): the angle from straight ahead along the top edge,
-pixel positions along the bottom and left edges, and a dashed centre line. Also boxes (approach targets).
+pixel positions along the bottom and left edges (for boxes), a dashed centre line, and the floor in
+perspective: the horizon, the car's track (where its sides pass) and floor distances in cm on the right.
+Also boxes (approach targets).
 An agent reads "the door is at +12°" off the scale instead of working it out from pixels."""
 import io
 import math
@@ -8,6 +10,10 @@ from PIL import Image, ImageDraw, ImageFont
 
 COLOUR = (255, 230, 0)
 SHADOW = (0, 0, 0)
+TRACK_COLOUR = (0, 210, 255)
+TRACK_FAR_CM = 300         # the track lines end this far ahead
+FLOOR_MARKS_CM = (10, 15, 20, 30, 50, 100)  # floor distances marked (beyond 1 m the rows crowd at the horizon)
+LABEL_ORDER_CM = (10, 20, 50, 100, 30, 15)  # labelled in this order, each only with a label height of room
 
 
 def focal(width, fov_deg):
@@ -32,8 +38,32 @@ def _font(size):
         return ImageFont.load_default()
 
 
-def annotate(jpeg, fov_deg, grid=True, box=None, quality=88):
-    """The JPEG with the scales (grid) and/or a box (x1, y1, x2, y2 in its pixels) drawn on it."""
+def floor_view(width, height, fov_deg, floor, far_cm=TRACK_FAR_CM):
+    """The floor in perspective, for a photo: (horizon row, track lines [(x_near, y_near, x_far, y_far)] for the
+    car's left and right side, distance marks [(d_cm, row, x_left, x_right)]). floor: dict with left, right
+    (the car's sides in cm, relative to the camera, left negative), camera_height (cm) and horizon (the row of
+    the horizon as a share of the photo height; 0.5 for a level camera). A pinhole camera: the floor point d cm
+    ahead and X cm to the side is at column w/2 + F X / d, row horizon + F H / d."""
+    f = focal(width, fov_deg)
+    cam_h = floor['camera_height']
+    horizon = floor.get('horizon', 0.5) * height
+    near = cam_h * f / (height - horizon)  # the floor's nearest visible point (bottom row)
+    lines = []
+    for side in (floor['left'], floor['right']):
+        d0 = near
+        x0 = width / 2 + f * side / d0
+        if not 0 <= x0 <= width:  # enters the picture through its side edge, farther away
+            d0 = f * abs(side) / (width / 2)
+            x0 = 0 if side < 0 else width
+        lines.append((x0, horizon + f * cam_h / d0, width / 2 + f * side / far_cm, horizon + f * cam_h / far_cm))
+    marks = [(d, horizon + f * cam_h / d, width / 2 + f * floor['left'] / d, width / 2 + f * floor['right'] / d)
+             for d in FLOOR_MARKS_CM if d > near]
+    return horizon, lines, marks
+
+
+def annotate(jpeg, fov_deg, grid=True, box=None, floor=None, quality=88):
+    """The JPEG with the scales (grid) and/or a box (x1, y1, x2, y2 in its pixels) drawn on it; with the scales
+    the floor in perspective if given (see floor_view): horizon, the car's track, distances in cm."""
     img = Image.open(io.BytesIO(jpeg)).convert('RGBA')
     w, h = img.size
     layer = Image.new('RGBA', img.size, (0, 0, 0, 0))
@@ -65,6 +95,25 @@ def annotate(jpeg, fov_deg, grid=True, box=None, quality=88):
         for y in range(step, h, step):
             d.line([(0, y), (size * 0.5, y)], fill=COLOUR + (200,), width=line)
             label((size * 0.6, y), str(y), 'lm')
+    if grid and floor is not None:
+        horizon, lines, marks = floor_view(w, h, fov_deg, floor)
+        for x in range(0, w, size):  # the horizon, dashed: the camera's eye level
+            d.line([(x, horizon), (x + size * 0.4, horizon)], fill=TRACK_COLOUR + (110,), width=line)
+        for x0, y0, x1, y1 in lines:
+            d.line([(x0, y0), (x1, y1)], fill=TRACK_COLOUR + (190,), width=line + 1)
+        rows = {}
+        for dist, y, xl, xr in marks:
+            d.line([(max(0, xl), y), (min(w - 1, xr), y)], fill=TRACK_COLOUR + (110,), width=line)
+            d.line([(w - size * 0.5, y), (w, y)], fill=TRACK_COLOUR + (255,), width=line)
+            rows[dist] = y
+        labelled = []
+        for dist in LABEL_ORDER_CM:
+            y = rows.get(dist)
+            if y is None or y > h - size * 1.4 or any(abs(y - other) < size for other in labelled):
+                continue  # not in the picture, under the pixel labels, or no room
+            labelled.append(y)
+            d.text((w - size * 0.6, y), f'{dist} cm', font=font, fill=TRACK_COLOUR + (255,), anchor='rm',
+                   stroke_width=max(1, size // 6), stroke_fill=SHADOW + (200,))
     if box is not None:
         x1, y1, x2, y2 = box
         d.rectangle([x1, y1, x2, y2], outline=(0, 255, 120, 255), width=max(2, w // 300))

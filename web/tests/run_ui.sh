@@ -16,6 +16,7 @@ done
 cat > "$WORK/config.json" <<EOF
 {"host": "127.0.0.1", "api": {"port": 18100},
  "stream": {"port": 18181, "path": "stream", "control_port": 18180, "rotate180": true},
+ "car": {"width_cm": 16, "camera_height_cm": 2, "camera_horizon": 0.625},
  "deadman_ms": 1000, "log_dir": "$WORK", "log_level": "INFO"}
 EOF
 

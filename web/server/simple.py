@@ -89,8 +89,12 @@ DEFAULT_APPROACH_WIDTH = 0.35   # /approach: stop when the thing is this share o
 MAX_APPROACH_STEPS, MAX_APPROACH_S = 25, 90
 APPROACH_TURN_MIN_DEG = 4       # /approach: turn towards the thing when it is this far off centre
 DEFAULT_APPROACH_SPEED = 80
-APPROACH_GROWTH_SHARE = 0.3     # /approach: after a step forward the thing must grow by this share of what the
-APPROACH_NOT_CLOSER_STEPS = 2   # ... step should make it grow (2 % without a distance); else, this often: not_closer
+# /approach: not_closer when the box has not grown by APPROACH_GROWN since it last did, although the steps
+# since then should have made it grow by APPROACH_EXPECTED (with size_cm), or after APPROACH_NOT_CLOSER_CM of
+# driving (without size_cm), or APPROACH_NOT_CLOSER_STEPS steps (without the calibration). The tracker sees
+# sizes only in steps of about 10 %, so a far thing does not grow visibly on one short step.
+APPROACH_GROWN, APPROACH_EXPECTED = 1.05, 1.25
+APPROACH_NOT_CLOSER_CM, APPROACH_NOT_CLOSER_STEPS = 100, 4
 
 
 class Failed(Exception):
@@ -131,6 +135,18 @@ def car_geometry(car):
     return geometry
 
 
+def car_floor(car):
+    """The floor geometry for drawing it on photos (overlay.floor_view): the car's sides relative to the camera,
+    camera height, horizon row; None without width_cm and camera_height_cm in the config."""
+    g = car_geometry(car)
+    width, height = g.get('width_cm'), g.get('camera_height_cm')
+    if not width or not height:
+        return None
+    offset = float(g.get('camera_offset_cm', 0))  # camera right of the car's middle
+    return {'left': -width / 2 - offset, 'right': width / 2 - offset, 'camera_height': float(height),
+            'horizon': float(g.get('camera_horizon', 0.5))}
+
+
 def car_section(car, model=None):
     """Markdown appended to API.md at /: this car's size, what follows from it for steering, and the
     distance calibration."""
@@ -159,9 +175,22 @@ def car_section(car, model=None):
                  f'away, with F = {focal} photo width. Example: a 6.5 cm wheel 70 px wide in an 800 px photo is about '
                  f'{6.5 * 400 / half / 70:.0f} cm away.')
     if height:
-        lines.append(f'- The floor shows from about {height / (half * 3 / 4):.0f} cm in front of the camera; anything '
-                     'nearer is below the picture. The horizon (eye level of the camera) is near the middle row: '
-                     'the farther away a thing stands, the closer its foot is to that row.')
+        horizon = float(g.get('camera_horizon', 0.5))
+        lines.append(f'- The floor shows from about {height / ((1 - horizon) * 2 * half * 3 / 4):.0f} cm in front of '
+                     'the camera; anything nearer is below the picture. The horizon (eye level of the camera) is at '
+                     f'{horizon:.0%} of the picture height from the top: the farther away a thing stands, the closer '
+                     'its foot is to that row.')
+    floor = car_floor(car)
+    if floor:
+        reach = width / 2 / half
+        lines.append(f'- The car is wider than what the camera sees close up: its sides come into view only about '
+                     f'{reach:.0f} cm ahead. A wall or leg at the left or right edge of the picture, low down, is '
+                     'already beside the car or touching it.')
+        lines.append(f'- Photos with scales (`grid`) show the floor in perspective: the horizon (dashed cyan), the car\'s track (two cyan lines on the floor '
+                     'where its sides pass when it drives straight on; anything standing on the floor between them is '
+                     'in the way) and floor distances in cm along the right edge: where a thing touches the floor, '
+                     'read its distance there. The camera is so low that the rows crowd towards the horizon: good '
+                     'to about 1 m, beyond that judge distances by size. Rocking while driving shifts it.')
     if model is None:
         lines.append('- Distance: **not calibrated** (no config `distance`): `cm=`, `/goto`, `/home` and positions '
                      '(`pose`) are not available; judge distances from the photos.')
@@ -215,6 +244,7 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
     shot_ids = itertools.count(1)
     shots_lock = threading.Lock()
     fov = float(car_geometry(car)['camera_fov_deg'])
+    floor = car_floor(car)
     model = DistanceModel.from_config(distance)
     pose = Pose()
     pose_state = {'restarts': robot.uno_restarts, 'note': None}
@@ -284,7 +314,7 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
         if not grid and box is None:
             return frame
         try:
-            return overlay.annotate(frame, fov, grid=grid, box=box)
+            return overlay.annotate(frame, fov, grid=grid, box=box, floor=floor)
         except Exception as e:  # not a decodable JPEG: the plain frame
             logger.warning('simple api: could not draw on the photo: %s', e)
             return frame
@@ -440,6 +470,15 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
         finally:
             stop_driving()
         return interrupt.is_set(), blocked or blocked_since(since), stuck
+
+    def not_closer(since):
+        """True if the steps since the box last grew should have made it grow visibly."""
+        if since['away'] is not None and model is not None:
+            left = since['away'] - since['cm']
+            return left <= 1 or since['away'] / left >= APPROACH_EXPECTED
+        if model is not None:
+            return since['cm'] >= APPROACH_NOT_CLOSER_CM
+        return since['steps'] >= APPROACH_NOT_CLOSER_STEPS
 
     def still(before, after, box):
         """True if two pictures (JPEG) are as good as the same around box (x1, y1, x2, y2, widened by half
@@ -809,7 +848,7 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
             start = time.monotonic()
             reason = 'max_steps'
             frame = raw
-            not_closer = 0
+            since = {'width': None, 'away': None, 'cm': 0.0, 'steps': 0}  # since the box last grew
             with holding(framesize):
                 for _ in range(MAX_APPROACH_STEPS):
                     x1, y1, x2, y2 = tracker.box
@@ -870,12 +909,15 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
                                 steps[-1]['cm'] = 0.0
                             reason = 'stuck'
                             break
-                        grew = (found[2] - found[0]) / seen
-                        wanted = 1.02
-                        if away and steps[-1].get('cm') and away - steps[-1]['cm'] > 1:
-                            wanted = 1 + APPROACH_GROWTH_SHARE * (away / (away - steps[-1]['cm']) - 1)
-                        not_closer = not_closer + 1 if grew < wanted else 0
-                        if not_closer >= APPROACH_NOT_CLOSER_STEPS:
+                        if since['width'] is None:
+                            since.update(width=seen, away=away)
+                        since['cm'] += steps[-1].get('cm') or 0.0
+                        since['steps'] += 1
+                        now_width = found[2] - found[0]
+                        if now_width >= since['width'] * APPROACH_GROWN:
+                            since.update(width=now_width, away=size_cm * focal_px / now_width if size_cm else None,
+                                         cm=0.0, steps=0)
+                        elif not_closer(since):
                             reason = 'not_closer'  # it follows a patch that does not grow: lost, or pushing
                             break
             seen = tracker.visible_box()

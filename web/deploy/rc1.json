@@ -15,7 +15,8 @@
         "width_cm": 16,
         "height_cm": 10,
         "camera_height_cm": 2,
-        "camera_position": "front centre"
+        "camera_position": "front centre",
+        "camera_horizon": 0.625
     },
     "distance": {
         "battery_v": 8.0,
