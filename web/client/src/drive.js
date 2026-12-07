@@ -15,10 +15,6 @@ const MOVE_KEYS = {
     ArrowLeft: 'left',
     ArrowRight: 'right',
 }
-const SERVO_KEYS = {
-    a: 'left',
-    s: 'right',
-}
 
 const capitalize = (s) => s.charAt(0).toUpperCase() + s.slice(1)
 
@@ -73,8 +69,6 @@ export function useDrive({ windowKeys = false } = {}) {
         }
     }
 
-    const servo = (dir) => r.send(md.move_cam_servo(dir))
-    const servoCenter = () => r.send(md.set_cam_servo(90))
 
     const joystick = (status) => {
         if (!status.active) {
@@ -98,8 +92,6 @@ export function useDrive({ windowKeys = false } = {}) {
                 pressed.add(e.key)
                 move(keysDirection(pressed) || 'stop')
             }
-        } else if (e.key.toLowerCase() in SERVO_KEYS && !e.repeat && store.getters.servo) {
-            servo(SERVO_KEYS[e.key.toLowerCase()])
         }
     }
 
@@ -146,7 +138,7 @@ export function useDrive({ windowKeys = false } = {}) {
         stopIfMoving()
     })
 
-    return { joystick, keydown, keyup, move, stop, servo, servoCenter }
+    return { joystick, keydown, keyup, move, stop }
 }
 
 export { joystickDirection, keysDirection }

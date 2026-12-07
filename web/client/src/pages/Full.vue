@@ -10,11 +10,6 @@
             <router-link to="/detail">details</router-link>
         </div>
         <joystick-control @status="drive.joystick" class="fixed bottom-2 right-2" />
-        <div v-if="store.getters.servo" class="fixed bottom-2 left-2">
-            <button @click="drive.servo('left')" class="text-base bg-red mr-2">←</button>
-            <button @click="drive.servoCenter()" class="text-base bg-red mr-2">|</button>
-            <button @click="drive.servo('right')" class="text-base bg-red">→</button>
-        </div>
     </div>
 </template>
 

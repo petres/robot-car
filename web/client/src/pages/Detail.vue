@@ -45,12 +45,18 @@
                     <span class="ml-2 text-xs w-8 text-right">{{ speed }}</span>
                 </div>
             </div>
-            <div v-if="store.getters.servo" class="group">
-                <div class="group-title">Camera servo (keys a / s):</div>
-                <button @click="drive.servo('left')" class="mr-2 text-base">←</button>
-                <button @click="drive.servoCenter()" class="mr-2 text-base">|</button>
-                <button @click="drive.servo('right')" class="text-base">→</button>
-            </div>
+        </div>
+        <div class="group">
+            <div class="group-title">Camera picture:</div>
+            <label class="text-xs">JPEG quality
+                <select id="quality" v-model.number="quality" @change="setQuality" class="ml-1 text-xs"
+                        :disabled="quality === null">
+                    <option v-for="q in QUALITIES" :key="q.value" :value="q.value">{{ q.label }}</option>
+                    <option v-if="quality !== null && !QUALITIES.some((q) => q.value === quality)" :value="quality">
+                        {{ quality }}</option>
+                </select>
+            </label>
+            <span class="ml-2 text-xs text-gray-500">{{ qualityNote }}</span>
         </div>
         <div v-if="store.getters.lineSensor" class="group">
             <div class="group-title">Line sensor underneath:</div>
@@ -73,7 +79,8 @@
 </template>
 
 <script setup>
-import { ref, computed } from 'vue'
+import { ref, computed, onMounted } from 'vue'
+import axios from 'axios'
 import { useStore } from 'vuex'
 
 import CameraView from '@/CameraView.vue'
@@ -88,9 +95,37 @@ const store = useStore()
 const drive = useDrive()
 
 const message = ref(`{
-    "N": 106,
-    "D1": 3
+    "N": 21,
+    "H": "range"
 }`)
+
+// JPEG quality of the camera board (lower = better picture, bigger frames); the server keeps a change until it
+// restarts (for good: config stream.controls.quality)
+const QUALITIES = [
+    { value: 5, label: '5 (best, biggest)' },
+    { value: 6, label: '6' },
+    { value: 8, label: '8' },
+    { value: 10, label: '10 (default)' },
+    { value: 12, label: '12' },
+    { value: 15, label: '15' },
+    { value: 20, label: '20' },
+    { value: 30, label: '30 (smallest, fastest)' },
+]
+const quality = ref(null)
+const qualityNote = ref('')
+const loadQuality = () => axios.get('/api/camera', { timeout: 5000 })
+    .then((res) => { quality.value = res.data.quality ?? null; qualityNote.value = '' })
+    .catch(() => { qualityNote.value = 'camera board not reachable' })
+const setQuality = () => {
+    qualityNote.value = 'setting…'
+    axios.get('/api/camera', { params: { quality: quality.value }, timeout: 5000 })
+        .then((res) => { quality.value = res.data.quality ?? quality.value; qualityNote.value = 'set' })
+        .catch((e) => {
+            qualityNote.value = `failed: ${(e.response && e.response.data && e.response.data.error) || e.message}`
+            loadQuality()
+        })
+}
+onMounted(loadQuality)
 
 const speed = computed({
     get: () => store.state.speed,

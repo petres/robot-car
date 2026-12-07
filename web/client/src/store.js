@@ -35,10 +35,6 @@ const store = createStore({
             const s = state.config.stream
             return `http://${state.config.host}:${s.port}/${s.path}`
         },
-        // the car has a camera servo (config "servo")
-        servo(state) {
-            return Boolean(state.config && state.config.servo)
-        },
         // the car's line sensor is connected (config "line_sensor", default true)
         lineSensor(state) {
             return !(state.config && state.config.line_sensor === false)

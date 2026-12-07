@@ -71,7 +71,6 @@ check('battery voltage in the status line', (await evaluate('document.body.inner
 await sleep(500)
 check('Wi-Fi signal in the status line', (await evaluate('document.querySelector(".status-line").innerText')).includes('Wi-Fi -50 dBm'),
     await evaluate('document.querySelector(".status-line").innerText'))
-check('no servo buttons without config servo', !(await evaluate('document.body.innerText')).includes('←|→'))
 check('full page connects to the car', /green/.test(await evaluate('document.querySelector(".status-line span").className')))
 check('no scales on the camera picture by default', await evaluate('document.querySelector("svg text") === null'))
 // a plain 640x480 picture: the fake camera's stream sends broken frames on purpose, which Chrome gives up on
@@ -172,6 +171,12 @@ check('reply listed under "Received from the car"', detailText.includes('{line_M
 check('line sensor shown next to the buttons', detailText.includes('L 160 · M 161 · R 162 · on the ground'), JSON.stringify(detailText))
 check('camera board status shown (brownout highlighted)', detailText.includes('last reset: brownout')
     && /text-red-500/.test(await evaluate('[...document.querySelectorAll("span")].find((e) => e.textContent === "brownout")?.className')))
+check('JPEG quality selector shows the board\'s quality', await evaluate('document.querySelector("#quality").value') === '10')
+await evaluate('const q = document.querySelector("#quality"); q.value = "6"; q.dispatchEvent(new Event("change"))')
+await sleep(1500)
+check('JPEG quality change sent to the camera board',
+    readFileSync(FAKE_LOG, 'utf8').includes('var=quality&val=6') && await evaluate('document.querySelector("#quality").value') === '6')
+check('no camera servo buttons', !(await evaluate('document.body.innerText')).includes('Camera servo'))
 await evaluate('document.querySelector("input[type=range]").value = 200; document.querySelector("input[type=range]").dispatchEvent(new Event("input"))')
 n = carCommands().length
 await evaluate('[...document.querySelectorAll("button")].find((b) => b.textContent === "↑").click()')

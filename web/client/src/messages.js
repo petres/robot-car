@@ -1,21 +1,6 @@
 // Commands of the car's UNO firmware (main/main.ino, protocol in main/README.md).
 // An "H" field is echoed in the reply: {H_ok} or {H_<value>}.
 
-const move_cam_dir_2_code = {
-    right: 4,
-    left: 3,
-}
-const move_cam_servo = (dir) => ({
-    N: 106,
-    D1: move_cam_dir_2_code[dir],
-})
-
-const set_cam_servo = (angle) => ({
-    N: 5,
-    D1: 1,
-    D2: angle,
-})
-
 // line sensor underneath: reply {line_<side>_<0..1023>}, dark (on the line) is about 250..850
 const LINE_SIDES = ['L', 'M', 'R']
 const read_line = (side) => ({
@@ -51,8 +36,6 @@ const rocker_move = (dir, speed) => ({
 const stop_all = () => ({ N: 100 })
 
 export {
-    move_cam_servo,
-    set_cam_servo,
     rocker_move,
     LINE_SIDES,
     read_line,

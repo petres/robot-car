@@ -174,6 +174,7 @@ framesize = 11
 driving = 0  # speed of the last drive command, 0: standing
 world = {'x': 0.0, 'y': 0.0, 'heading': 0}
 BUMP_TWIST = 15
+quality = 10  # the camera board's JPEG quality (/control var=quality)
 RANGE_CM = 87
 TARGET = (60.0, 200.0, 20.0, 30.0)  # x, y, width, height in cm
 FOCAL = 400 / math.tan(math.radians(30))  # 60 degrees across, 800 px
@@ -264,8 +265,9 @@ class Cam(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        global quality
         if self.path.startswith('/status'):
-            body = json.dumps({'framesize': 11, 'reset_reason': 'brownout', 'uptime_s': 42,
+            body = json.dumps({'framesize': 11, 'quality': quality, 'reset_reason': 'brownout', 'uptime_s': 42,
                                'rssi': -50, 'tx_power_dbm': 13.0}).encode()
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
@@ -275,6 +277,8 @@ class Cam(BaseHTTPRequestHandler):
             return
         if self.path.startswith('/control'):
             log('control', self.path)
+            if 'var=quality' in self.path:
+                quality = int(self.path.rsplit('val=', 1)[1])
             if 'var=framesize' in self.path:
                 global framesize
                 framesize = int(self.path.rsplit('val=', 1)[1])
