@@ -1,12 +1,13 @@
 // Arduino UNO of the robot car (ELEGOO Smart Robot Car V4.0: TB6612 motor driver, MPU6050).
 // A rewrite of ELEGOO's SmartRobotCarV4.0_V1_20230201 (see git history) for driving over the
 // ESP32 camera board. It speaks the same serial protocol (commands used here: README.md) and
-// drops what these cars do not use: distance sensor and line tracking modes, IR remote,
-// light commands.
+// drops what these cars do not use: ELEGOO's autonomous modes (obstacle avoidance, following,
+// line tracking), IR remote, light commands. The ultrasonic distance sensor is read all the time
+// (sonar.cpp) and can stop forward driving (N:134).
 //
 // Safety: soft start and pause before reversing (motors.cpp), link watchdog (stops driving
 // when the ESP32's heartbeats stop), stop when pushing against something (and optionally on a
-// jolt), loop never blocks while driving (servo moves in the background).
+// jolt, or when the distance sensor sees something close ahead), loop never blocks while driving (servo moves in the background).
 //
 // Per-car settings (gyro gain and direction, straight hold, bump checks) can be set over the
 // serial line; the web server sends them from its config after connecting and after {ready}.
@@ -17,6 +18,7 @@
 
 #include "gyro.h"
 #include "motors.h"
+#include "sonar.h"
 
 #define PIN_KEY 2
 #define PIN_LED 4
@@ -48,6 +50,9 @@ const unsigned long BUMP_SETTLE_MS = 300;    // ... except this soon after a sud
 const uint8_t PUSH_DEFAULT_DEG = 10;         // pushing: driving straight, this far off course ... (N:128)
 const uint16_t PUSH_DEFAULT_MS = 400;        // ... for this long: something holds the car (free driving: < 7 degrees)
 const uint8_t PUSH_MIN_SPEED = 60;           // only from this speed on
+const uint8_t RANGE_STOP_DEFAULT = 0;        // driving forward: stop when the distance sensor reads closer than this
+                                             // many cm (N:134; 0: off) ...
+const uint8_t RANGE_STOP_READINGS = 2;       // ... this many readings in a row (60 ms apart; one can be a stray echo)
 const unsigned long LEARN_SIGN_MS = 300;     // spinning this long the "wrong" way: gyro is mounted the other way
 const int EEPROM_MAGIC = 0, EEPROM_SIGN = 1;      // magic 0xA5: learned from spins, 0xA4: set with N:129
 const int EEPROM_TRIM_MAGIC = 2, EEPROM_TRIM = 3;  // gyro rest target (N:125), 2 bytes
@@ -104,6 +109,7 @@ static unsigned long offCourseSince = 0;
 static float offCoursePeak = 0;           // largest error since offCourseSince
 const float PUSH_BACK_DEG = 2;            // turned back towards the course by this much: the hold works, start again
 static float offCourseMax = 0;            // largest course error while driving straight since the last N:122
+static uint8_t rangeStop = RANGE_STOP_DEFAULT;  // cm, 0 = off
 static unsigned long blockedAt = 0;       // last {blocked}; 0: none
 const uint16_t BLOCKED_HOLD_MS = 500;     // drive commands after {blocked} are ignored this long
 
@@ -307,15 +313,30 @@ static bool pushing() {
   return millis() - offCourseSince >= pushMs;
 }
 
-// the car hit something (a jolt) or pushes against it: stop and say so ({blocked}{B_impact} or
-// {blocked}{B_push}; a turn still answers with its angle). Returns true if it stopped.
+// driving towards what the distance sensor looks at (it faces straight ahead)
+static bool forwards() {
+  if (mode != DRIVE && mode != TIMED) {
+    return false;
+  }
+  if (direction == SIDES) {
+    return sideLeft > 0 && sideRight > 0;
+  }
+  return direction == FORWARD || direction == LEFT_FORWARD || direction == RIGHT_FORWARD;
+}
+
+// the car hit something (a jolt), pushes against it or the distance sensor sees it close ahead: stop and
+// say so ({blocked}{B_impact}, {blocked}{B_push} or {blocked}{B_range}; a turn still answers with its
+// angle). Returns true if it stopped.
 static bool bumped() {
   if (!driving() || motors::idle() || (mode == TURN && turn.braking)) {
     offCourse = false;
     return false;
   }
   const __FlashStringHelper *why = NULL;
-  if (millis() - motors::lastJump() >= BUMP_SETTLE_MS) {  // right after a speed change the car jerks by itself
+  if (rangeStop != 0 && forwards() && sonar::closer(rangeStop) >= RANGE_STOP_READINGS) {
+    why = F("range");
+  }
+  if (!why && millis() - motors::lastJump() >= BUMP_SETTLE_MS) {  // right after a speed change the car jerks by itself
     float jolt = gyro::jolt();
     joltMax = max(joltMax, jolt);
     if (bumpLimit != 0 && jolt * 10 >= bumpLimit) {
@@ -533,6 +554,9 @@ static void handle(const char *msg) {
       Serial.print(deg);
       Serial.print('}');
     }
+    Serial.print(F("{D_"));  // distance ahead in cm: 0 nothing within range, -1 no sensor
+    Serial.print(sonar::cm());
+    Serial.print('}');
     return;
   }
   if (!findKey(msg, "N")) {
@@ -731,10 +755,10 @@ static void handle(const char *msg) {
       reply(h, F("ok"));
       break;
     case 131: {  // settings: {H_<gain x100>,<direction>,<learning>,<Kp x10>,<Ki x10>,<push deg>,<push ms>,
-                 //            <impact 0.1 g>,<rest target / 100>,<range>,<turn coast ms>,<LED mode>,<LED brightness>}
+                 //            <impact 0.1 g>,<rest target / 100>,<range>,<turn coast ms>,<LED mode>,<LED brightness>,<range stop cm>}
       int values[] = {(int)lround(gyro::getGain() * 100), clockwise, learnSign, (int)lround(straightKp * 10),
                       (int)lround(straightKi * 10), pushDeg, (int)pushMs, bumpLimit, gyro::getRestTarget() / 100,
-                      gyro::getRange(), (int)lround(turnLead * 1000), ledMode, ledBrightness};
+                      gyro::getRange(), (int)lround(turnLead * 1000), ledMode, ledBrightness, rangeStop};
       Serial.print('{');
       Serial.print(h);
       Serial.print('_');
@@ -752,6 +776,18 @@ static void handle(const char *msg) {
       }
       break;
     }
+    case 21:  // distance sensor: {H_<cm>}, 0 nothing within range (~4 m), -1 no sensor
+      replyNumber(sonar::cm());
+      break;
+    case 134:  // driving forward: stop when the distance sensor reads closer than D1 cm (0: off, the default;
+               // up to 200), {blocked}{B_range}; until restart
+      if (d1 < 0 || d1 > 200) {
+        reply(h, F("bad"));
+        break;
+      }
+      rangeStop = d1;
+      reply(h, F("ok"));
+      break;
     case 23:  // lifted off the ground? {H_true} / {H_false}
       reply(h, lifted() ? F("true") : F("false"));
       break;
@@ -905,6 +941,7 @@ void setup() {
   motors::init();
   pinMode(PIN_KEY, INPUT_PULLUP);
   FastLED.addLeds<NEOPIXEL, PIN_LED>(led, 1);
+  sonar::init();
   servoMove(1, 9);
   servoMove(2, 9);
   if (EEPROM.read(EEPROM_TRIM_MAGIC) == 0xA6) {
@@ -932,6 +969,7 @@ void loop() {
   checkLink();
   readBattery();
   readButton();
+  sonar::update();
   switch (mode) {
     case TIMED:
       if (timedLimit && (long)(millis() - timedUntil) >= 0) {

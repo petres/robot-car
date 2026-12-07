@@ -5,7 +5,9 @@ Prints one line per event: <t> <kind> <detail>
 The camera follows /control?var=framesize (frames of that size, as JPEG headers say).
 Answers N:131 (settings) with fixed values; {"N":999} makes it say {ready} (UNO restarted).
 The car reports a heading that follows its N:120 turns, and bumps into something ({blocked})
-0.2 s after a drive command with speed 77, twisting by BUMP_TWIST degrees (a hit on its right side). While it drives, the camera's picture changes (a bar
+0.2 s after a drive command with speed 77, twisting by BUMP_TWIST degrees (a hit on its right side), and
+stops for its distance sensor ({blocked}{B_range}, no twist) 0.2 s after one with speed 76. The distance
+sensor reads RANGE_CM. While it drives, the camera's picture changes (a bar
 moving across), except at speed 78: then it is stuck against a wall and the picture stays the same.
 Standing still, the camera shows a small room: a chequered target 20 cm wide at x 60, y 200 cm (y along
 heading 0, x to its right), seen from where the car is. The car moves by a speed model (soft start 1 PWM
@@ -50,6 +52,7 @@ def handle_car(conn):
     turns = []  # (due, tag, degrees, sign, start) of N:120 turns: answered when done or (angle so far) ended by a new command
     heading = world['heading']
     bump_at = None
+    bump_by = 'push'
     motion = {'dir': 0, 'target': 0, 'pwm': 0.0, 't': time.monotonic()}
     while True:
         step_world(motion, heading)
@@ -67,7 +70,7 @@ def handle_car(conn):
                     begin = True
                     if buf == '{Heartbeat}':
                         hb_ok = True
-                        pending_reply += '{V_7.62}{Y_%d}' % heading  # the UNO's answer: battery, heading
+                        pending_reply += '{V_7.62}{Y_%d}{D_%d}' % (heading, RANGE_CM)  # battery, heading, distance
                     else:
                         log('cmd', buf)
                         try:
@@ -91,8 +94,9 @@ def handle_car(conn):
                         elif cmd.get('N') == 102:
                             driving = cmd.get('D2', 0)
                             motion.update(dir=cmd.get('D1'), target=driving)
-                        if cmd.get('N') == 102 and cmd.get('D2') == 77:
+                        if cmd.get('N') == 102 and cmd.get('D2') in (76, 77):
                             bump_at = time.monotonic() + 0.2
+                            bump_by = 'range' if cmd.get('D2') == 76 else 'push'
                         if cmd.get('N') == 120:  # turn: ~200 deg/s, ends 1 degree short
                             deg = cmd.get('D2', 0)
                             turns.append((time.monotonic() + deg / 200 + 0.3, h, deg, 1 if cmd.get('D1') == 4 else -1,
@@ -102,7 +106,9 @@ def handle_car(conn):
                         elif cmd.get('N') == 23:
                             pending_reply += '{%s_false}' % h
                         elif cmd.get('N') == 131:  # settings readout
-                            pending_reply += '{%s_580,-1,0,20,10,12,500,0,0,1,40,0,10}' % h
+                            pending_reply += '{%s_580,-1,0,20,10,12,500,0,0,1,40,0,10,15}' % h
+                        elif cmd.get('N') == 21:  # distance sensor
+                            pending_reply += '{%s_%d}' % (h, RANGE_CM)
                         elif (cmd.get('N') == 132 and cmd.get('D1') not in (0, 1, 2)) or (
                                 cmd.get('N') == 133 and not 1 <= cmd.get('D1', 0) <= 255):
                             pending_reply += '{%s_bad}' % h
@@ -125,10 +131,11 @@ def handle_car(conn):
             log('world', '%.1f %.1f %d' % (world['x'], world['y'], heading))
         if bump_at is not None and bump_at <= time.monotonic():
             bump_at = None
-            heading = (heading + BUMP_TWIST) % 360  # hit on the right side going forward: it turns right
-            world['heading'] = heading
-            log('bump')
-            pending_reply += '{blocked}'
+            if bump_by == 'push':
+                heading = (heading + BUMP_TWIST) % 360  # hit on the right side going forward: it turns right
+                world['heading'] = heading
+            log('bump', bump_by)
+            pending_reply += '{blocked}{B_%s}' % bump_by
         if time.monotonic() - last_hb > 1:
             # glue the heartbeat and pending replies into one packet on purpose
             conn.sendall(('{Heartbeat}' + pending_reply).encode())
@@ -167,6 +174,7 @@ framesize = 11
 driving = 0  # speed of the last drive command, 0: standing
 world = {'x': 0.0, 'y': 0.0, 'heading': 0}
 BUMP_TWIST = 15
+RANGE_CM = 87
 TARGET = (60.0, 200.0, 20.0, 30.0)  # x, y, width, height in cm
 FOCAL = 400 / math.tan(math.radians(30))  # 60 degrees across, 800 px
 K, P0 = 0.3, 40  # cm/s per PWM step above P0

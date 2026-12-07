@@ -19,7 +19,11 @@ bool gyroPresent = true, clipAtZero = false;
 int gyroBias = 0, zTrim = 0;
 float gyroSensitivity = 1;
 uint8_t eeprom[1024];
+bool triggered = false;
+int sonarCm = 0;           // fake distance sensor: what is ahead (0: nothing within range, -1: no sensor)
 }  // namespace fake
+uint8_t PCMSK0, PCICR;
+namespace sonar { void isr_PCINT0_vect(); }
 FakeSerial Serial;
 FakeFastLED FastLED;
 FakeWire Wire;
@@ -51,6 +55,32 @@ static float drift = 0;         // deg/s clockwise while driving forward (the ca
 const float DPS_PER_PWM = 1.2;  // spin at 90 per side: (90 - -90) * 1.2 = 216 deg/s
 const float INERTIA_MS = 40;
 
+// fake distance sensor: after a trigger pulse on D13 the echo pin D12 goes high 0.4 ms later, for
+// 58 us per cm (nothing within range: 38 ms, as the HC-SR04 does); edges at their exact time
+static unsigned long echoRise = 0, echoFall = 0;
+static void echoEdge(unsigned long at, int level) {
+  unsigned long now = fake::now_us;
+  fake::now_us = at;
+  fake::pins[12] = level;
+  sonar::isr_PCINT0_vect();
+  fake::now_us = now;
+}
+static void sonarStep() {
+  if (fake::triggered && fake::sonarCm >= 0) {  // trigger pulse ended
+    echoRise = fake::now_us + 400;
+    echoFall = echoRise + (fake::sonarCm > 0 ? (unsigned long)(fake::sonarCm * 58) : 38000);
+  }
+  fake::triggered = false;
+  if (echoRise && fake::now_us >= echoRise) {
+    echoEdge(echoRise, 1);
+    echoRise = 0;
+  }
+  if (!echoRise && echoFall && fake::now_us >= echoFall) {
+    echoEdge(echoFall, 0);
+    echoFall = 0;
+  }
+}
+
 static void run(unsigned long ms) {
   for (unsigned long i = 0; i < ms; i++) {
     fake::now_us += 1000;
@@ -62,6 +92,7 @@ static void run(unsigned long ms) {
       physicalRate += (target - physicalRate) / INERTIA_MS;
       fake::gyroZ = (int)(-mounting * physicalRate * 65.5);
     }
+    sonarStep();
     loop();
   }
 }
@@ -744,10 +775,10 @@ int main() {
     check("N:130 out of range: {k_bad}", replies() == "{k_bad}");
     send("{\"N\":131,\"H\":\"s\"}");
     r = replies();
-    int v[13] = {0};
-    int got = sscanf(r.c_str(), "{s_%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d}", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5],
-                     &v[6], &v[7], &v[8], &v[9], &v[10], &v[11], &v[12]);
-    check("N:131: settings readout", got == 13 && v[11] == 0 && v[12] == 10 && v[0] == 100 && v[1] == 1 && v[2] == 1 && v[3] == 20 && v[4] == 20
+    int v[14] = {0};
+    int got = sscanf(r.c_str(), "{s_%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d}", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5],
+                     &v[6], &v[7], &v[8], &v[9], &v[10], &v[11], &v[12], &v[13]);
+    check("N:131: settings readout", got == 14 && v[13] == 0 && v[11] == 0 && v[12] == 10 && v[0] == 100 && v[1] == 1 && v[2] == 1 && v[3] == 20 && v[4] == 20
           && v[5] == 10 && v[6] == 400 && v[9] == 1 && v[10] == (int)lround(turnLead * 1000), r);
     send("{\"N\":130,\"D1\":20,\"D2\":0}");
     drift = 0;
@@ -831,6 +862,83 @@ int main() {
     run(500);
     check("N:120 without a gyro: {g_nogyro}, no movement", replies() == "{g_nogyro}" && leftWheel() == 0);
     fake::gyroPresent = true;
+  }
+
+  {  // distance sensor: read all the time, reported with each heartbeat and on N:21
+    reset();
+    auto distance = []() {
+      send("{Heartbeat}");
+      std::string r = replies();
+      size_t at = r.find("{D_");
+      return at == std::string::npos ? -99 : atoi(r.c_str() + at + 3);
+    };
+    fake::sonarCm = -1;
+    run(1000);
+    int none = distance();
+    fake::sonarCm = 0;
+    run(300);
+    int far = distance();
+    fake::sonarCm = 37;
+    run(300);
+    int d = distance();
+    send("{\"N\":21,\"H\":\"r\"}");
+    std::string r = replies();
+    check("distance: -1 without sensor, 0 when nothing is in range, cm otherwise; N:21",
+          none == -1 && far == 0 && d == 37 && r == "{r_37}", std::to_string(none) + " " + std::to_string(far) + " " +
+          std::to_string(d) + " " + r);
+
+    fake::sonarCm = 150;
+    send("{\"N\":102,\"D1\":1,\"D2\":100}");
+    run(1000);
+    fake::sonarCm = 25;
+    run(500);
+    check("range stop off by default: drives on", leftWheel() == 100 && replies().find("blocked") == std::string::npos);
+    send("{\"N\":134,\"D1\":20,\"H\":\"c\"}");
+    check("N:134 sets the stop distance", replies() == "{c_ok}");
+    run(300);
+    bool on = leftWheel() == 100;
+    fake::sonarCm = 15;
+    run(300);
+    r = replies();
+    check("range stop: forward, 2 readings closer than 20 cm -> {blocked}{B_range}", on && leftWheel() == 0
+          && mode == STANDBY && r.find("{blocked}{B_range}") != std::string::npos, r + " " + wheels());
+    run(600);
+    send("{\"N\":102,\"D1\":2,\"D2\":100}");
+    run(800);
+    check("range stop: backing away is allowed", leftWheel() == -100, wheels());
+    reset();
+    send("{\"N\":102,\"D1\":3,\"D2\":100}");
+    run(500);
+    check("range stop: spinning on the spot is allowed", leftWheel() == -100 && rightWheel() == 100, wheels());
+    reset();
+    fake::sonarCm = 15;
+    send("{\"N\":102,\"D1\":1,\"D2\":100}");
+    run(300);
+    check("range stop: starting forward with something close stops at once", leftWheel() == 0 && mode == STANDBY, wheels());
+    fake::sonarCm = 60;
+    run(600);
+    send("{\"N\":1,\"D1\":0,\"D2\":80,\"D3\":1}");
+    run(600);
+    bool sides = leftWheel() == 80;
+    fake::sonarCm = 10;
+    run(300);
+    check("range stop: both sides forward (N:1) stops too", sides && leftWheel() == 0, wheels());
+    {  // a single stray reading does not stop the car
+      fake::sonarCm = 100;
+      reset();
+      send("{\"N\":102,\"D1\":1,\"D2\":100}");
+      run(500);
+      fake::sonarCm = 5;
+      run(61);  // one ping
+      fake::sonarCm = 100;
+      run(500);
+      check("range stop: one stray reading is ignored", leftWheel() == 100, wheels());
+    }
+    send("{\"N\":134,\"D1\":300,\"H\":\"c\"}");
+    check("N:134 out of range: {c_bad}", replies().find("{c_bad}") != std::string::npos);
+    send("{\"N\":134,\"D1\":0}");
+    fake::sonarCm = 0;
+    reset();
   }
 
   printf(failures ? "\nFAILED: %d\n" : "\nALL PASSED\n", failures);

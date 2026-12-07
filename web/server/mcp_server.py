@@ -94,7 +94,10 @@ def tools(servo):
               '/measure', required=['shot', 'x', 'y']),
         _tool('pose', 'Estimated position (x_cm, y_cm, error_cm) and heading; reset makes here the new start.',
               {'reset': {'type': 'boolean', 'default': False}}, '/pose'),
-        _tool('status', 'Battery voltage, gyro heading, connection.', {}, '/status'),
+        _tool('range', 'Distance straight ahead from the ultrasonic sensor at the front (cm; 0: nothing within '
+              'about 4 m). It sees in a narrow cone from its own height: thin legs and low things may not show.',
+              {}, '/range'),
+        _tool('status', 'Battery voltage, gyro heading, distance ahead (range_cm), connection.', {}, '/status'),
         _tool('stop', 'Stop at once (ends a running move).', {}, '/stop'),
         _tool('led', 'The RGB LED on top of the car (off by default; it points up, no light for the camera).',
               {'mode': {'type': 'string', 'enum': ['off', 'status']},

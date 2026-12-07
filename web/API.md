@@ -31,7 +31,8 @@ right in the answers.
 | `GET /shots/12.jpg` | a photo taken by `/photo`, `/move`, `/turn`, `/goto` (with `photo=1`), `/scan`, `/drive`, `/approach`; the last 40 are kept |
 | `GET /stop` | stop at once (also ends a running `/move`, `/turn` or `/scan`) |
 | `GET /look?angle=90` | only on a car with a camera servo (otherwise 404): turn the camera, 90 = straight ahead, 0 and 180 = the two sides |
-| `GET /status` | connection state, `battery_v` (battery voltage), `heading_deg` (gyro heading, see below) |
+| `GET /range` | only on a car with the ultrasonic distance sensor: `range_cm`, the distance straight ahead (0: nothing within about 4 m) |
+| `GET /status` | connection state, `battery_v` (battery voltage), `heading_deg` (gyro heading, see below), `range_cm` (distance sensor; -1: none, null: older firmware) |
 
 `/move` parameters:
 
@@ -51,8 +52,11 @@ Answer: `{"valid": true, "dir": "forward", "ms": 503, "speed": 100, "interrupted
 with the distance calibration also `"cm": 18.5` (estimated distance driven, negative backwards) and
 `"pose": {"x_cm": 12, "y_cm": 40, "error_cm": 6}`, see "Position").
 
-`blocked: true`: the car ran into something and stopped by itself: driving straight, the obstacle
-twisted it off course and held it there. Back off or turn before driving on.
+`blocked: true`: the car stopped by itself; `blocked_by` says why: `push` (driving straight, an obstacle
+twisted it off course and held it there), `impact` (a jolt) or `range` (a car with the distance sensor:
+something closer ahead than its stop distance, config `uno.range_stop_cm`; it stopped before touching it).
+Back off or turn before driving on. A car with the distance sensor adds `range_cm` (distance straight ahead
+after the stop) to the answers of `/move`, `/turn`, `/drive`, `/goto` and `/home`.
 
 `stuck: true`: the car stopped because its camera picture hardly changed for over a second although it
 was driving, typically pushing head-on against a wall or furniture (which does not twist it, so it is
@@ -192,8 +196,13 @@ photos when it matters.
   track (between the cyan lines: chair and table legs, cables), read its distance off the cm scale where it
   touches the floor (beyond about 50 cm: from its size), and drive with `cm=` to stop well before it. On a
   glossy floor a thing's mirror image continues below it: its foot is where thing and mirror image meet, not
-  the bottom of the reflection (that reads much too near). `/drive` does not stop for things in the way; it
-  only notices a hit afterwards, if at all.
+  the bottom of the reflection (that reads much too near). Without a distance sensor `/drive` does not stop
+  for things in the way; it only notices a hit afterwards, if at all.
+- **Distance sensor** (if the car has one: `range_cm` in `/status`): it measures straight ahead in a narrow
+  cone (about ±15°) from its own height, and forward driving stops by itself before things closer than the
+  stop distance (`blocked_by: range`). Use `range_cm` to check the camera's distance estimates and walls ahead;
+  it misses thin chair legs, things lower than the sensor, soft fabric and surfaces at a slant (the echo
+  goes away: reads too far or 0). Things beside the track still need the photo.
 - **Use `grid=1`** on photos: read the angle of a thing off the top scale and `/turn` by it. Anything
   on the floor between the cyan track lines is in the way; the right edge says how far (cm).
 - **Mind the width**: the car's sides are outside the picture for the first few cm; a wall at the edge
@@ -250,7 +259,8 @@ claude mcp add --transport http rc1 https://rc1.dach.abteil.org/api/mcp
 
 - Every move ends with a stop, and is at most 3 s long (`/drive` and each leg of `/goto`: 10 s); a turn gives up
   after 2 s + 40 ms per degree; `/approach` ends after 90 s.
-- The car stops by itself when it bumps into something (`blocked`).
+- The car stops by itself when it bumps into something (`blocked`), and a car with the distance sensor before
+  something close ahead (`blocked_by: range`).
 - If this server or the connection to the car goes away mid-move, the car stops on its own
   within a few seconds.
 - The web page can drive at the same time; the last command wins. Do not run two agents on one car.

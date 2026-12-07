@@ -13,6 +13,7 @@
 /stop    stop at once (also ends a running move)
 /look    turn the camera servo (only with config "servo": true)
 /led     the UNO's RGB LED: off (the default), status colours or a fixed colour
+/range   distance ahead from the ultrasonic sensor (cm)
 grid=1 on any photo draws scales on it: degrees from straight ahead along the top, pixels along the edges.
 """
 import io
@@ -376,6 +377,21 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
     def blocked_since(since):
         return any(m['message'] == BLOCKED for m in received_since(since))
 
+    def blocked_by(since):
+        """Why the UNO stopped by itself since then: push, impact or range (its {B_<why>} after {blocked})."""
+        for m in reversed(received_since(since)):
+            if m['message'].startswith('{B_'):
+                return m['message'][3:-1]
+        return None
+
+    def distance_ahead():
+        """The distance sensor's reading now (cm; 0 nothing within ~4 m), None without sensor or report."""
+        try:
+            cm = robot.fresh_range()
+        except Exception:
+            return None
+        return cm if cm is not None and cm >= 0 else None
+
     def reply_to(tag, since):
         """Value of the car's answer {<tag>_<value>}, or None."""
         prefix = '{' + tag + '_'
@@ -428,6 +444,9 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
         if photo:
             result['photo'] = store(settled_frame(framesize), grid=grid)
         result['heading_deg'] = heading()
+        cm = distance_ahead()
+        if cm is not None:
+            result['range_cm'] = cm
         if model is not None:
             result['pose'] = pose_info()
         return result
@@ -539,7 +558,7 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
         forward, a thing held back on the right turns the car right (heading up), going backward left; None
         for curves (they turn anyway) or without a twist reading."""
         turned = last_drive.get('twist')
-        if turned is None or direction not in ('forward', 'backward'):
+        if turned is None or direction not in ('forward', 'backward') or last_drive.get('by') == 'range':
             return None
         right = (turned > 0) == (direction == 'forward')
         return {'side': 'right' if right else 'left', 'twist_deg': round(turned)}
@@ -550,8 +569,10 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
         check_pose()
         before = heading()  # asked now: the last report may be from before a turn
         start = time.monotonic()
+        since = time.time()
         interrupted, blocked, stuck = drive_for(direction, ms, target, on_tick, watch)
         last_drive['twist'] = twist(before, heading()) if blocked else None
+        last_drive['by'] = blocked_by(since) if blocked else None
         if model is None or direction in SPINS:
             return interrupted, blocked, stuck, None
         driven = (time.monotonic() - start) * 1000
@@ -561,7 +582,7 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
         cm = model.cm(speed, driven, robot.battery_voltage())
         if direction.startswith('backward'):
             cm = -cm
-        pose.add(cm, before, heading(), sure=not (stuck or blocked))
+        pose.add(cm, before, heading(), sure=not (stuck or (blocked and last_drive['by'] != 'range')))
         return interrupted, blocked, stuck, round(cm, 1)
 
     def dodge(direction, side, aim):
@@ -627,6 +648,8 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
             result = {'valid': True, 'dir': direction, 'ms': round((time.monotonic() - start) * 1000),
                       'speed': target, 'interrupted': interrupted, 'blocked': blocked, 'stuck': stuck}
             hit = hit_info(direction) if blocked else None
+            if blocked and last_drive.get('by'):
+                result['blocked_by'] = last_drive['by']
             if hit:
                 result['hit'] = hit
             if driven is not None:
@@ -818,8 +841,13 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
                 logger.info('simple api: drive blocked')
             result = {'valid': True, 'dir': direction, 'ms': ms, 'speed': speed, 'interrupted': interrupted,
                       'blocked': blocked, 'stuck': stuck, 'photos': photos, 'heading_deg': photos[-1]['heading_deg']}
+            if blocked and last_drive.get('by'):
+                result['blocked_by'] = last_drive['by']
             if hits:
                 result['hits'] = hits
+            cm_ahead = distance_ahead()
+            if cm_ahead is not None:
+                result['range_cm'] = cm_ahead
             if driven is not None:
                 result['cm'] = driven
                 result['pose'] = pose_info()
@@ -1112,6 +1140,19 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
         send({'N': 100})
         logger.info('simple api: stop')
         return jsonify({'valid': True})
+
+    @app.route('/range')
+    def get_range():
+        ensure_robot()
+        cm = robot.fresh_range()
+        if cm is None:
+            raise Failed('no distance report from the car (UNO firmware without the distance sensor?)', 503)
+        if cm < 0:
+            raise Failed('the car has no distance sensor (no echo)', 404)
+        result = {'valid': True, 'range_cm': cm, 'heading_deg': robot.heading()}
+        if cm == 0:
+            result['note'] = 'nothing within about 4 m (or a surface at a slant that sends the echo away)'
+        return jsonify(result)
 
     @app.route('/led', methods=['GET', 'POST'])
     def led():

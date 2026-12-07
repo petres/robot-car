@@ -4,5 +4,5 @@ set -e
 cd "$(dirname "$0")"
 OUT=../../.build/uno-test
 mkdir -p "$OUT"
-g++ -std=c++17 -Wall -Wextra -Wno-unused-parameter -I stubs -x c++ ../motors.cpp ../gyro.cpp host_test.cpp -o "$OUT/host_test"
+g++ -std=c++17 -Wall -Wextra -Wno-unused-parameter -I stubs -x c++ ../motors.cpp ../gyro.cpp ../sonar.cpp host_test.cpp -o "$OUT/host_test"
 "$OUT/host_test"

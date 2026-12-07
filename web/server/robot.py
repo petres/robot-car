@@ -24,6 +24,7 @@ HEARTBEAT = '{Heartbeat}'
 STOP = '{"N":100}'  # firmware: clear all functions, standby
 VOLTAGE_PREFIX = '{V_'  # our UNO firmware answers each heartbeat with the battery voltage: {V_7.62}
 HEADING_PREFIX = '{Y_'  # ... and the gyro heading, degrees clockwise 0..359: {Y_270}
+RANGE_PREFIX = '{D_'    # ... and the distance sensor, cm ahead: {D_37} (0 nothing within ~4 m, -1 no sensor)
 BLOCKED = '{blocked}'   # the UNO stopped by itself: it bumped into something
 READY = '{ready}'       # the UNO (re)started
 SETTINGS_TAG = re.compile(r'^\{(cfg\d+)_(.*)\}$')  # answers to the settings, tagged cfg<n>
@@ -67,7 +68,7 @@ def moving_after(cmd):
 
 
 UNO_KEYS = {'gyro_gain', 'gyro_sign', 'gyro_range', 'gyro_rest', 'straight_kp', 'straight_ki',
-            'push_deg', 'push_ms', 'impact_g', 'led', 'led_brightness'}
+            'push_deg', 'push_ms', 'impact_g', 'led', 'led_brightness', 'range_stop_cm'}
 LED_MODES = {'off': 0, 'status': 1}  # N:132 D1; 2: fixed colour D2 = 0xRRGGBB
 
 
@@ -98,7 +99,8 @@ def uno_settings(uno):
 
     gyro_gain (N:126, x100, EEPROM), gyro_sign 1/-1/0 = learn (N:129, EEPROM), gyro_range 0..3 (N:124),
     straight_kp / straight_ki (N:130, x10), push_deg / push_ms (N:128), impact_g (N:121, x10; 0 off),
-    led off / status / #rrggbb (N:132; the UNO starts with it off), led_brightness 1..255 (N:133, 10), gyro_rest (N:125, raw reading / 100 at rest; last: it blocks the UNO for ~0.7 s and needs the car
+    led off / status / #rrggbb (N:132; the UNO starts with it off), led_brightness 1..255 (N:133, 10),
+    range_stop_cm 0..200 (N:134: driving forward, stop when the distance sensor reads closer; 0 off), gyro_rest (N:125, raw reading / 100 at rest; last: it blocks the UNO for ~0.7 s and needs the car
     standing still). Unknown keys raise ValueError, so a typo does not go unnoticed.
     """
     uno = uno or {}
@@ -126,13 +128,19 @@ def uno_settings(uno):
         commands.append(('led', led_command(uno['led'])))
     if 'led_brightness' in uno:
         commands.append(('led_brightness', led_brightness_command(uno['led_brightness'])))
+    if 'range_stop_cm' in uno:
+        cm = int(uno['range_stop_cm'])
+        if not 0 <= cm <= 200:
+            raise ValueError(f'range_stop_cm must be 0 (off) to 200, got {cm}')
+        commands.append(('range_stop', {'N': 134, 'D1': cm}))
     if 'gyro_rest' in uno:
         commands.append(('gyro_rest', {'N': 125, 'D1': int(uno['gyro_rest'])}))
     return commands
 
 
 SETTINGS_FIELDS = ('gyro_gain', 'gyro_sign', 'gyro_learning', 'straight_kp', 'straight_ki', 'push_deg', 'push_ms',
-                   'impact_g', 'gyro_rest', 'gyro_range', 'turn_coast_ms', 'led', 'led_brightness')  # led*: since 2026-12-06
+                   'impact_g', 'gyro_rest', 'gyro_range', 'turn_coast_ms', 'led', 'led_brightness',  # led*: since 2026-12-06
+                   'range_stop_cm')  # since 2026-12-07
 SETTINGS_SCALE = {'gyro_gain': 100, 'straight_kp': 10, 'straight_ki': 10, 'impact_g': 10}
 
 
@@ -142,7 +150,7 @@ def parse_settings(value):
         numbers = [int(v) for v in value.split(',')]
     except (AttributeError, ValueError):
         return None
-    if len(numbers) not in (len(SETTINGS_FIELDS) - 2, len(SETTINGS_FIELDS)):  # older firmware: no led fields
+    if len(numbers) not in (len(SETTINGS_FIELDS) - 3, len(SETTINGS_FIELDS) - 1, len(SETTINGS_FIELDS)):  # older firmware
         return None
     out = {}
     for name, n in zip(SETTINGS_FIELDS, numbers):
@@ -202,6 +210,7 @@ class Robot:
         self._battery = None  # (volts, monotonic time)
         self._heading = None  # (degrees, monotonic time)
         self._heading_cond = threading.Condition()
+        self._range = None    # (cm, monotonic time)
         self.stopped_at = 0.0  # monotonic time the car was last told to stop (or stopped by itself)
 
         self.uno_restarts = 0     # {ready} seen while connected
@@ -231,6 +240,7 @@ class Robot:
             'deadman_stops': self.deadman_stops,
             'battery_v': self.battery_voltage(),
             'heading_deg': self.heading(),
+            'range_cm': self.range_cm(),
             'uno_settings': dict(self._settings_state),
             'uno_restarts': self.uno_restarts,
         }
@@ -244,6 +254,23 @@ class Robot:
         """Latest gyro heading, degrees clockwise 0..359 (None without gyro or report in the last 5 s)."""
         h = self._heading
         return h[0] if h is not None and time.monotonic() - h[1] < 5 else None
+
+    def range_cm(self):
+        """Latest distance ahead from the ultrasonic sensor in cm: 0 nothing within ~4 m, -1 no sensor; None without a
+        report in the last 5 s (older UNO firmware)."""
+        r = self._range
+        return r[0] if r is not None and time.monotonic() - r[1] < 5 else None
+
+    def fresh_range(self, timeout=0.5):
+        """Ask the UNO for the distance now (it reports it with each heartbeat answer) and wait for it."""
+        asked = time.monotonic()
+        try:
+            self._send_q.put(HEARTBEAT)
+        except Exception:
+            return self.range_cm()
+        with self._heading_cond:
+            self._heading_cond.wait_for(lambda: self._range is not None and self._range[1] >= asked, timeout)
+        return self.range_cm()
 
     def fresh_heading(self, timeout=0.5):
         """Ask the UNO for its heading now (it reports it with each heartbeat answer) and wait for it."""
@@ -467,6 +494,15 @@ class Robot:
                         continue
                     with self._heading_cond:
                         self._heading = heading
+                        self._heading_cond.notify_all()
+                elif m.startswith(RANGE_PREFIX):
+                    try:
+                        reading = (int(m[len(RANGE_PREFIX):-1]), time.monotonic())
+                    except ValueError:
+                        logger.warning('bad distance message %s', m)
+                        continue
+                    with self._heading_cond:
+                        self._range = reading
                         self._heading_cond.notify_all()
                 elif SETTINGS_TAG.match(m):
                     tag, value = SETTINGS_TAG.match(m).groups()

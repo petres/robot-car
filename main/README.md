@@ -8,6 +8,7 @@ until commit `ca6457b`), keeping its serial protocol for the commands below.
 |---|---|
 | `main.ino` | modes, serial protocol, link watchdog, battery, button, LED, servo |
 | `motors.cpp` | TB6612 output with soft start and pause before reversing |
+| `sonar.cpp` | ultrasonic distance sensor (HC-SR04, shield port: trigger D13, echo D12), pinged every 60 ms, echo timed by a pin change interrupt (never blocks the loop) |
 | `gyro.cpp` | MPU6050 (direct I2C): heading from the z gyro, offset re-measured while standing still; jolts from the accelerometer |
 | `test/` | tests on the PC with fake hardware: `main/test/run.sh` |
 | `bin/flash-wifi.sh` | flash over Wi-Fi through the ESP32 (below) |
@@ -44,7 +45,7 @@ Once it answers, the ESP32 keeps it awake until avrdude connects to port 102 (`-
 sends its first byte; from then on the data passes through. The old firmware is read back into
 `.build/uno-<ip>-backup-<time>.hex` first. The shield switch stays on "cam". A watchdog reset does not
 start Optiboot, so without the button the UNO cannot be flashed this way (a wire from a free pin to RESET
-would make it fully remote). `GET /uno-flash` shows the state and the first bytes in each direction.
+would make it fully remote; not D12/D13, the distance sensor uses them). `GET /uno-flash` shows the state and the first bytes in each direction.
 First used on car 2 on 2026-12-03 (about 15 s for backup, write and verify).
 
 `main/test/fake_bootloader.py` plays ESP32 + bootloader for testing the script (see its docstring).
@@ -76,6 +77,11 @@ First used on car 2 on 2026-12-03 (about 15 s for backup, write and verify).
     10° or more off course for 0.4 s (`N:128`): something holds it and twists it, and the straight
     hold cannot bring it back. When the car turns back towards the course by 2° (the overshoot after
     a curve), the time starts again.
+  - **Distance sensor (off by default, `N:134`):** driving forward (also forward curves and both sides
+    forward with `N:1`/`N:4`), two readings in a row (60 ms apart) closer than the limit:
+    `{blocked}{B_range}`. Backing away and turning on the spot are always allowed. A single stray
+    echo does not stop the car. The sensor looks straight ahead in a cone of about 15°, from its own
+    height: thin chair legs and things lower than the sensor can go unseen.
   - **Impact (off by default):** a single accelerometer reading (x/y minus its running average) over
     the limit (`N:121`), except within 300 ms of a sudden speed change (a side starting, stopping,
     reversing or dropping by 25 at once, as when steering): the car jerks by itself then.
@@ -118,7 +124,7 @@ Messages are flat JSON objects in `{}`. `H` is an optional tag echoed in the rep
 
 | command | meaning | reply |
 |---|---|---|
-| `{Heartbeat}` | from the ESP32, once a second while a client is connected | `{V_7.62}` battery voltage, then `{Y_<0..359>}` heading (with gyro) |
+| `{Heartbeat}` | from the ESP32, once a second while a client is connected | `{V_7.62}` battery voltage, then `{Y_<0..359>}` heading (with gyro), then `{D_<cm>}` distance ahead (0 nothing within ~4 m, −1 no sensor; since 2026-12-07) |
 | `N:102 D1 D2` | joystick: D1 1 forward, 2 backward, 3 left, 4 right (on the spot), 5 forward-left, 6 backward-left, 7 forward-right, 8 backward-right, 9 stop; D2 speed 0..255 (0: stop) | none |
 | `N:100` | stop everything (standby) | `{ok}` |
 | `N:110` | the same | `{H_ok}` |
@@ -131,6 +137,8 @@ Messages are flat JSON objects in `{}`. `H` is an optional tag echoed in the rep
 | `N:120 D1 D2 D3` | turn on the spot by an angle: D1 3 left / 4 right, D2 degrees 1..360, D3 speed (0: 90) | `{H_<degrees turned>}` when done or ended early, `{H_nogyro}` without gyro |
 | `N:22 D1` | line sensor D1 0 left, 1 middle, 2 right | `{H_<0..1023>}` (darker = higher) |
 | `N:23` | lifted off the ground? | `{H_true}` / `{H_false}` |
+| `N:21` | distance sensor | `{H_<cm>}` (0 nothing within ~4 m, −1 no sensor) |
+| `N:134 D1` | driving forward: stop when the distance sensor reads closer than D1 cm (0 off, the default; up to 200), until restart | `{H_ok}` / `{H_bad}`; the stop: `{blocked}{B_range}` |
 | `N:121 D1` | impact: stop on a jolt of D1 × 0.1 g or more (0: off, the default; at most 40) | `{H_ok}` |
 | `N:122` | since the last `N:122`: largest jolt the impact check saw (0.01 g) and largest course error driving straight (degrees) | `{H_<jolt>,<degrees>}` |
 | `N:128 D1 D2` | pushing: stop when driving straight D1 degrees off course (0: off; default 10) for D2 ms (default 400; 0 keeps it) | `{H_ok}` |
@@ -141,7 +149,7 @@ Messages are flat JSON objects in `{}`. `H` is an optional tag echoed in the rep
 | `N:126 D1` | gyro gain D1 / 100 (50..2000) for a chip that reads too little, kept in EEPROM (byte 5 = 0xA7, 6–7 value) | `{H_ok}` |
 | `N:129 D1` | gyro direction: 1 / -1 set it (spins no longer change it), 0 learn it from spins again; kept in EEPROM | `{H_ok}` / `{H_bad}` |
 | `N:130 D1 D2` | straight hold: D1 Kp × 10 (PWM steps per degree, default 20), D2 Ki × 10 (per degree-second, default 0); 0..200 each, until the next start | `{H_ok}` / `{H_bad}` |
-| `N:131` | settings: gain × 100, direction, learning (1/0), Kp × 10, Ki × 10, push degrees, push ms, impact (0.1 g), rest target / 100, gyro range, turn coasting ms, LED mode, LED brightness | `{H_<13 numbers>}` (11 before 2026-12-06: no LED fields) |
+| `N:131` | settings: gain × 100, direction, learning (1/0), Kp × 10, Ki × 10, push degrees, push ms, impact (0.1 g), rest target / 100, gyro range, turn coasting ms, LED mode, LED brightness, range stop cm | `{H_<14 numbers>}` (13 before 2026-12-07: no range stop; 11 before 2026-12-06: no LED fields) |
 | `N:132 D1 D2` | LED: D1 0 off (the default after a start), 1 status colours, 2 fixed colour D2 = 0xRRGGBB as a number (e.g. 16744448 = orange), until the next start | `{H_ok}` / `{H_bad}` |
 | `N:133 D1` | LED brightness 1..255 (10 after a start), for every mode and the low battery flash, until the next start | `{H_ok}` / `{H_bad}` |
 | (from the car) | bumped into something and stopped | `{blocked}` |

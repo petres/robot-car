@@ -44,6 +44,7 @@ pixi run front                      # frontend on :8000, proxies /api to :8888
 | `uno.impact_g` | impact stop on a jolt of this many g (0: off, the default), `N:121` |
 | `uno.led` | the UNO's RGB LED: `off` (what the UNO starts with), `status` (breathing violet / blue standby, violet driving) or a colour `#rrggbb`, `N:132`; a low battery flashes red in every mode |
 | `uno.led_brightness` | LED brightness 1..255 for every mode and the low battery flash (the UNO starts with 10), `N:133` |
+| `uno.range_stop_cm` | driving forward, stop when the ultrasonic distance sensor reads closer than this (cm, 0: off, the default), `N:134`; answers say `blocked_by: range` (rc1 since 2026-12-07: 12) |
 | `uno.gyro_range` | 0..3: ±250, 500 (default), 1000, 2000 °/s, `N:124` |
 | `uno.gyro_rest` | trim the chip to read this × 100 at rest, `N:125` (sent last: blocks the UNO for ~0.7 s, the car must stand still); EEPROM |
 | `log_level`, `log_dir` | log file `robot-car.log` (rotated, 3 × 1 MB), default dir `instance/` |

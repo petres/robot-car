@@ -119,6 +119,10 @@ try:
     check('N:131 answer with the LED mode and brightness parsed', p['led'] == 'colour' and p['led_brightness'] == 30, p)
     check('uno settings: led_brightness', robot_module.uno_settings({'led_brightness': 5})
           == [('led_brightness', {'N': 133, 'D1': 5})])
+    check('N:131 answer with the range stop', (robot_module.parse_settings('580,1,0,25,5,10,400,0,160,1,40,2,30,15')
+                                               or {}).get('range_stop_cm') == 15)
+    check('uno settings: range_stop_cm', robot_module.uno_settings({'range_stop_cm': 12})
+          == [('range_stop', {'N': 134, 'D1': 12})])
     p = robot_module.parse_settings('580,1,0,25,5,10,400,0,160,1,40')
     check('N:131 answer parsed', p == {'gyro_gain': 5.8, 'gyro_sign': 1, 'gyro_learning': False, 'straight_kp': 2.5,
                                         'straight_ki': 0.5, 'push_deg': 10, 'push_ms': 400, 'impact_g': 0, 'gyro_rest': 160,
@@ -325,7 +329,15 @@ try:
     dt = time.monotonic() - t
     check('/move: blocked by a bump, ends early', r.get('blocked') is True and not r['interrupted'] and dt < 1.5,
           f'{dt:.2f}s {r}')
-    check('/move: the gyro twist tells the side that hit', r.get('hit') == {'side': 'right', 'twist_deg': 15}, r)
+    check('/move: the gyro twist tells the side that hit', r.get('hit') == {'side': 'right', 'twist_deg': 15}
+          and r.get('blocked_by') == 'push', r)
+    check('/move: distance ahead in the answer', r.get('range_cm') == 87, r)
+    r = requests.get(API + '/move', params={'dir': 'forward', 'ms': 2000, 'speed': 76}, timeout=10).json()
+    check('/move: stopped by the distance sensor: blocked_by range, no hit side', r.get('blocked') is True
+          and r.get('blocked_by') == 'range' and 'hit' not in r, r)
+    r = requests.get(API + '/range', timeout=5).json()
+    check('/range: distance ahead', r.get('valid') and r.get('range_cm') == 87, r)
+    check('/status: range_cm', status().get('range_cm') == 87, status())
     # sharp photos: taken once the car has rested for 0.7 s
     requests.get(API + '/move', params={'dir': 'forward', 'ms': 100}, timeout=10)
     t = time.monotonic()
@@ -394,6 +406,9 @@ try:
     check('/drive?on_hit=deflect: dodges each hit (back, turn left away, sidestep, turn back), at most 3 times',
           [h['side'] for h in r.get('hits', [])] == ['right'] * 4 and r['blocked'] is True
           and fake_log().count('"N":120') - turns_before == 6, r)
+    r = requests.get(API + '/drive', params={'s': 3, 'speed': 76, 'on_hit': 'deflect'}, timeout=20).json()
+    check('/drive?on_hit=deflect: a distance sensor stop is not dodged (no side)', r.get('blocked') is True
+          and r.get('blocked_by') == 'range' and not r.get('hits') and r.get('range_cm') == 87, r)
     r = requests.get(API + '/drive', params={'dir': 'forward-left', 'on_hit': 'deflect'}, timeout=5)
     check('/drive?on_hit=deflect on a curve: refused', r.status_code == 400, r.text)
     r = requests.get(API + '/drive', params={'s': 6, 'speed': 78}, timeout=20).json()
@@ -585,7 +600,7 @@ try:
     n = requests.post(API + '/mcp', json={'jsonrpc': '2.0', 'method': 'notifications/initialized'}, timeout=5)
     check('mcp notification: 202, no body', n.status_code == 202 and not n.content, n.status_code)
     names = [t['name'] for t in rpc('tools/list').get('result', {}).get('tools', [])]
-    check('mcp tools/list', {'look', 'drive', 'move', 'turn', 'scan', 'approach', 'goto', 'home', 'measure', 'pose', 'status', 'stop',
+    check('mcp tools/list', {'look', 'drive', 'move', 'turn', 'scan', 'approach', 'goto', 'home', 'measure', 'pose', 'range', 'status', 'stop',
                              'led', 'pan_camera'} == set(names), names)
     r = rpc('tools/call', {'name': 'look', 'arguments': {}})
     c = r.get('result', {}).get('content', [])
