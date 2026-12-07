@@ -5,7 +5,9 @@ the step's dead-reckoning pose into one grid.
 
 usage: tools/build_map.py out.png run_dir [run_dir ...]   (runs must share one pose frame: no server restart or
        /pose reset between them, car not carried around)
-white: floor seen, black: obstacle 2-12 cm high, grey: not seen; blue: the path, numbers every 5 steps.
+white: floor seen, black: obstacle 2-12 cm high, grey: not seen; blue: the path, numbers every 5 steps; red dots:
+what the ultrasonic distance sensor saw (walls, furniture; rc1 since 2026-12-07). The camera geometry comes from
+<run>/car.json (written by explore2.py), else CAR (rc2 as of 2026-12-06).
 """
 import json
 import math
@@ -20,6 +22,7 @@ import freespace  # noqa: E402
 
 CELL = 4        # cm per cell
 RANGE = 100     # cm: farther pixels are left out (depth and pose get vague)
+SENSOR_MAX_CM = 300  # distance sensor readings farther than this are left out
 CAR = {'camera_fov_deg': 93, 'camera_horizon': 0.435, 'camera_height_cm': 9.5, 'camera_yaw_deg': -10}
 
 
@@ -57,12 +60,21 @@ def column_scan(d, cam, res):
 
 def main():
     out, runs = sys.argv[1], sys.argv[2:]
-    cam = freespace.Camera.of(CAR)
-    steps = []
+    car = CAR
+    if os.path.exists(f'{runs[0]}/car.json'):
+        car = json.load(open(f'{runs[0]}/car.json'))
+    cam = freespace.Camera.of(car)
+    front = float(car.get('length_cm', 24)) / 2  # the sensor sits at the front, the pose is the car's middle
+    steps, echoes = [], []
     for run in runs:
         for line in open(f'{run}/log.jsonl'):
             r = json.loads(line)
             p = r.get('pose') or {}
+            if p.get('x_cm') is not None:
+                for h, cm in r.get('ranges') or ():
+                    if 0 < cm < SENSOR_MAX_CM:
+                        t = math.radians(h)
+                        echoes.append((p['x_cm'] + (cm + front) * math.sin(t), p['y_cm'] + (cm + front) * math.cos(t)))
             if p.get('x_cm') is not None and p.get('heading') is not None and os.path.exists(f"{run}/{r['n']}.jpg"):
                 steps.append((run, r['n'], p['x_cm'], p['y_cm'], p['heading']))
     pts_free, pts_obst, path = [], [], []
@@ -79,7 +91,7 @@ def main():
         pts_free.append(world(fl))
         pts_obst.append(world(ob))
         print(f'{run} {n}: scale {res["scale"]:.2f}', flush=True)
-    allp = np.vstack(pts_free + pts_obst + [np.array(path, float)])
+    allp = np.vstack(pts_free + pts_obst + [np.array(path, float)] + ([np.array(echoes, float)] if echoes else []))
     x0, y0 = allp.min(0) - 20
     x1, y1 = allp.max(0) + 20
     W, H = int((x1 - x0) / CELL) + 1, int((y1 - y0) / CELL) + 1
@@ -117,6 +129,9 @@ def main():
         dr.line([px(g, y0), px(g, y1)], fill=(210, 210, 255))
     for g in range(int(y0 // 100 + 1) * 100, int(y1), 100):
         dr.line([px(x0, g), px(x1, g)], fill=(210, 210, 255))
+    for e in echoes:
+        cx, cy = px(*e)
+        dr.ellipse([cx - 3, cy - 3, cx + 3, cy + 3], fill=(230, 30, 30))
     dr.line([px(*p) for p in path], fill=(40, 90, 230), width=3)
     for i, p in enumerate(path):
         if i % 5 == 0:
@@ -124,7 +139,7 @@ def main():
             dr.ellipse([cx - 4, cy - 4, cx + 4, cy + 4], fill=(230, 60, 60))
             dr.text((cx + 6, cy - 6), str(i), fill=(200, 0, 0))
     dr.text((6, 6), f'{len(steps)} photos; grid lines every 1 m; white floor, black obstacles, grey unseen; '
-            'blue: path (dead reckoning)', fill='black')
+            'blue: path (dead reckoning); red: distance sensor', fill='black')
     im.save(out)
     print(out, f'{W * CELL} x {H * CELL} cm')
 
