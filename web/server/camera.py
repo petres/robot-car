@@ -225,7 +225,8 @@ class Camera:
     def _apply_controls(self):
         """Rotation by 180° (vertical + horizontal flip) and the configured sensor settings, sent to the
         camera on each connect (it forgets them when it restarts)."""
-        settings = {'vflip': 1, 'hmirror': 1} if self.rotate180 else {}
+        flip = 1 if self.rotate180 else 0  # always sent: the board keeps an old flip until it restarts
+        settings = {'vflip': flip, 'hmirror': flip}
         settings.update(self.controls)
         if self._framesize != self.stream_framesize:  # reconnected during a photo: the board restarted
             settings['framesize'] = self._framesize
