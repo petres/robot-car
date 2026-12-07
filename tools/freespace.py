@@ -33,19 +33,25 @@ def depth_map(jpeg, size='large'):
 
 
 class Camera:
-    def __init__(self, width=800, height=600, fov_deg=93, horizon=0.435, height_cm=9.5, yaw_deg=-10):
+    def __init__(self, width=800, height=600, fov_deg=93, horizon=0.435, height_cm=9.5, yaw_deg=-10, ahead_cm=12,
+                 front_cm=12):
         self.w, self.h = width, height
         self.f = width / 2 / math.tan(math.radians(fov_deg / 2))
         self.yh = horizon * height
         self.cam = height_cm / 100
         self.yaw = math.radians(yaw_deg)
         self.half_fov = math.radians(fov_deg / 2)
+        self.ahead = ahead_cm  # camera ahead of the axis the car turns about (its middle)
+        self.front = front_cm  # the car's front ahead of that axis
 
     @classmethod
     def of(cls, car):
         """From the server's GET /car."""
+        front = float(car.get('length_cm', 24)) / 2
+        ahead = car.get('camera_ahead_cm')
         return cls(fov_deg=float(car.get('camera_fov_deg', 60)), horizon=float(car.get('camera_horizon', 0.5)),
-                   height_cm=float(car.get('camera_height_cm', 5)), yaw_deg=float(car.get('camera_yaw_deg') or 0))
+                   height_cm=float(car.get('camera_height_cm', 5)), yaw_deg=float(car.get('camera_yaw_deg') or 0),
+                   ahead_cm=float(ahead) if ahead is not None else front, front_cm=front)
 
 
 def analyse(d, cam):
@@ -76,14 +82,17 @@ def analyse(d, cam):
 
 def free_along(res, cam, deg, half_width_cm):
     """How far the car can drive in direction deg (relative to the heading) before an obstacle enters its
-    corridor (half_width_cm each side); None if that direction is too close to the picture's edge."""
+    corridor (half_width_cm each side); None if that direction is too close to the picture's edge. deg is a turn
+    of the car, about its middle: the camera sits cam.ahead cm in front of that, so the points are moved there first,
+    and the distance is counted from the car's front after the turn."""
     lo, hi = cam.yaw - cam.half_fov, cam.yaw + cam.half_fov
     t = math.radians(deg)
     if not (lo + math.radians(EDGE_DEG) <= t <= hi - math.radians(EDGE_DEG)):
         return None
-    fwd = res['forward'] * math.cos(t) + res['side'] * math.sin(t)
-    side = -res['forward'] * math.sin(t) + res['side'] * math.cos(t)
-    hit = np.sort(fwd[(np.abs(side) < half_width_cm) & (fwd > 0)])
+    ahead = res['forward'] + cam.ahead  # from the turning axis
+    fwd = ahead * math.cos(t) + res['side'] * math.sin(t)
+    side = -ahead * math.sin(t) + res['side'] * math.cos(t)
+    hit = np.sort(fwd[(np.abs(side) < half_width_cm) & (fwd > 0)] - cam.front)
     # the corridor is only seen from where both its edges are inside the picture
     seen_from = max(half_width_cm / max(math.tan(hi - t), 1e-3), half_width_cm / max(math.tan(t - lo), 1e-3))
     if len(hit) >= MIN_PIXELS:

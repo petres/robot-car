@@ -31,6 +31,7 @@ right in the answers.
 | `GET /shots/12.jpg` | a photo taken by `/photo`, `/move`, `/turn`, `/goto` (with `photo=1`), `/scan`, `/drive`, `/approach`; the last 40 are kept |
 | `GET /stop` | stop at once (also ends a running `/move`, `/turn` or `/scan`) |
 | `GET /look?angle=90` | only on a car with a camera servo (otherwise 404): turn the camera, 90 = straight ahead, 0 and 180 = the two sides |
+| `GET /camera?quality=8` | the camera's picture settings; give some to change them until the server restarts: `quality` (JPEG, 4..63, lower = better and bigger, 10 by default), `brightness`, `contrast`, `saturation`, `sharpness`, `ae_level` (exposure) −2..2, `gainceiling` 0..6 and `aec2` 0/1 (dark rooms). Without values: the current ones |
 | `GET /range` | only on a car with the ultrasonic distance sensor: `range_cm`, the distance straight ahead (0: nothing within about 4 m) |
 | `GET /status` | connection state, `battery_v` (battery voltage), `heading_deg` (gyro heading, see below), `range_cm` (distance sensor; -1: none, null: older firmware) |
 
@@ -203,7 +204,8 @@ photos when it matters.
   stop distance (`blocked_by: range`). Use `range_cm` to check the camera's distance estimates and walls ahead;
   it misses thin chair legs, things lower than the sensor, soft fabric and surfaces at a slant (the echo
   goes away: reads too far or 0). Things beside the track still need the photo.
-- **Use `grid=1`** on photos: read the angle of a thing off the top scale and `/turn` by it. Anything
+- **Use `grid=1`** on photos: read the angle of a thing off the top scale and `/turn` by it (far things; the car
+  turns about its middle, behind the camera, so for things close by take `turn_deg` from `/measure`). Anything
   on the floor between the cyan track lines is in the way; the right edge says how far (cm).
 - **Mind the width**: the car's sides are outside the picture for the first few cm; a wall at the edge
   of the picture low down already touches it. Keep things outside the track lines.

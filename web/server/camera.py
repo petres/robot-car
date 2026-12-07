@@ -149,6 +149,30 @@ class Camera:
         self._switched = FRAMESIZES.get(framesize, (0, 0))[0] > 800 or FRAMESIZES.get(self._framesize, (0, 0))[0] > 800
         self._framesize = framesize
 
+    def set_control(self, var, val):
+        """Change a sensor setting on the board now (/control) and keep it: it is sent again after each connect,
+        as the board forgets it when it restarts. Raises ConnectionError."""
+        if not self.control_url:
+            raise ConnectionError('no control port configured')
+        try:
+            r = requests.get(self.control_url, params={'var': var, 'val': val}, timeout=3)
+        except requests.RequestException as e:
+            raise ConnectionError(f'camera {var}={val}: {e}') from e
+        if r.status_code != 200:
+            raise ConnectionError(f'camera {var}={val}: HTTP {r.status_code}')
+        self.controls[var] = val
+        logger.info('camera %s = %s', var, val)
+
+    def settings(self):
+        """The board's sensor settings (its /status). Raises ConnectionError."""
+        if not self.control_url:
+            raise ConnectionError('no control port configured')
+        url = self.control_url.rsplit('/', 1)[0] + '/status'
+        try:
+            return requests.get(url, timeout=3).json()
+        except (requests.RequestException, ValueError) as e:
+            raise ConnectionError(f'camera board {url}: {e}') from e
+
     def next_frame(self, timeout=6):
         """A frame begun after this call, at the current frame size (after a switch to or from a big
         size also past the frames whose exposure still settles). None if none came within timeout."""

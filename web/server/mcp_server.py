@@ -94,6 +94,11 @@ def tools(servo):
               '/measure', required=['shot', 'x', 'y']),
         _tool('pose', 'Estimated position (x_cm, y_cm, error_cm) and heading; reset makes here the new start.',
               {'reset': {'type': 'boolean', 'default': False}}, '/pose'),
+        _tool('camera', 'The camera\'s picture settings; give values to change them (until the server restarts). '
+              'quality: JPEG quality 4..63, lower = better and bigger (10 by default); brightness, contrast, '
+              'saturation, sharpness, ae_level (exposure) -2..2; gainceiling 0..6 and aec2 0/1 for dark rooms.',
+              {k: {'type': 'integer'} for k in ('quality', 'brightness', 'contrast', 'saturation', 'sharpness',
+                                                 'ae_level', 'gainceiling', 'aec2')}, '/camera'),
         _tool('range', 'Distance straight ahead from the ultrasonic sensor at the front (cm; 0: nothing within '
               'about 4 m). It sees in a narrow cone from its own height: thin legs and low things may not show.',
               {}, '/range'),

@@ -335,6 +335,10 @@ try:
     r = requests.get(API + '/move', params={'dir': 'forward', 'ms': 2000, 'speed': 76}, timeout=10).json()
     check('/move: stopped by the distance sensor: blocked_by range, no hit side', r.get('blocked') is True
           and r.get('blocked_by') == 'range' and 'hit' not in r, r)
+    r = requests.get(API + '/camera', params={'quality': 8, 'ae_level': 5}, timeout=5).json()
+    check('/camera: changes sent to the board (out of range: clamped) and kept for the next connect',
+          r.get('valid') and r.get('changed') == {'quality': 8, 'ae_level': 2} and 'var=quality&val=8' in fake_log()
+          and 'quality' in r, r)
     r = requests.get(API + '/range', timeout=5).json()
     check('/range: distance ahead', r.get('valid') and r.get('range_cm') == 87, r)
     check('/status: range_cm', status().get('range_cm') == 87, status())
@@ -482,6 +486,8 @@ try:
     f800 = overlay.focal(800, 60)
     m = requests.get(API + '/measure', params={'shot': shot, 'x': 400 + f800 * 20 / 50, 'y': 300 + f800 * 2 / 50},
                      timeout=5).json()
+    check('/measure: turn_deg from the turning axis (camera 12 cm ahead of it: half the length): atan(20 / 62)',
+          m.get('turn_deg') == round(math.degrees(math.atan2(20, 62)), 1), m)
     check('/measure: a floor point 50 cm ahead, 20 cm right: distance, side, outside the track, not in the way',
           m.get('distance_cm') == 50 and m.get('side_cm') == 20 and m.get('outside_track_cm') == 12
           and m.get('in_the_way') is False and m.get('distance_from') == 'floor', m)
@@ -601,7 +607,7 @@ try:
     check('mcp notification: 202, no body', n.status_code == 202 and not n.content, n.status_code)
     names = [t['name'] for t in rpc('tools/list').get('result', {}).get('tools', [])]
     check('mcp tools/list', {'look', 'drive', 'move', 'turn', 'scan', 'approach', 'goto', 'home', 'measure', 'pose', 'range', 'status', 'stop',
-                             'led', 'pan_camera'} == set(names), names)
+                             'led', 'pan_camera', 'camera'} == set(names), names)
     r = rpc('tools/call', {'name': 'look', 'arguments': {}})
     c = r.get('result', {}).get('content', [])
     check('mcp look: the shot name and the photo inline', len(c) == 2 and c[1]['type'] == 'image'

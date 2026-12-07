@@ -14,6 +14,7 @@
 /look    turn the camera servo (only with config "servo": true)
 /led     the UNO's RGB LED: off (the default), status colours or a fixed colour
 /range   distance ahead from the ultrasonic sensor (cm)
+/camera  the camera's picture settings: JPEG quality, brightness, exposure (read, or change for this run)
 grid=1 on any photo draws scales on it: degrees from straight ahead along the top, pixels along the edges.
 """
 import io
@@ -140,6 +141,11 @@ def float_arg(name, default, low, high):
     return max(low, min(high, value))
 
 
+# camera settings /camera can change (names and ranges as on the ESP32's /control)
+CAMERA_SETTINGS = {'quality': (4, 63), 'brightness': (-2, 2), 'contrast': (-2, 2), 'saturation': (-2, 2),
+                   'sharpness': (-2, 2), 'ae_level': (-2, 2), 'gainceiling': (0, 6), 'aec2': (0, 1)}
+
+
 def car_geometry(car):
     """The config's "car" (sizes in cm, camera field of view in degrees) with the defaults filled in."""
     geometry = dict(car or {})
@@ -159,6 +165,15 @@ def camera_yaw(car):
     return float(car_geometry(car).get('camera_yaw_deg', 0) or 0)
 
 
+def camera_ahead(car):
+    """How far the camera sits ahead of the axis the car turns about (config camera_ahead_cm; default half its length:
+    the car turns about its middle, the camera is at the front)."""
+    g = car_geometry(car)
+    if g.get('camera_ahead_cm') is not None:
+        return float(g['camera_ahead_cm'])
+    return float(g.get('length_cm') or 0) / 2
+
+
 def car_floor(car):
     """The floor geometry for drawing it on photos (overlay.floor_view): the car's sides relative to the camera,
     camera height, horizon row; None without width_cm and camera_height_cm in the config."""
@@ -168,6 +183,7 @@ def car_floor(car):
         return None
     offset = float(g.get('camera_offset_cm', 0))  # camera right of the car's middle
     return {'left': -width / 2 - offset, 'right': width / 2 - offset, 'camera_height': float(height),
+            'ahead': camera_ahead(car),
             'horizon': float(g.get('camera_horizon', 0.5)), 'offset': offset, 'yaw': camera_yaw(car),
             'car_height': float(g['height_cm']) if g.get('height_cm') else None}
 
@@ -202,6 +218,14 @@ def car_section(car, model=None):
     lines.append(f'- To face something at pixel column x of a photo w pixels wide, turn about '
                  f'(x / w − 0.5) × {fov:g}' + (f' {"+" if yaw > 0 else "−"} {abs(yaw):g}' if yaw else '') +
                  ' degrees: right if positive, left if negative (or read it off the scale).')
+    ahead = camera_ahead(car)
+    if ahead:
+        lines.append(f'- The car turns on the spot about its middle; the camera is {ahead:g} cm ahead of that axis. '
+                     'So the scale\'s angles are right for things far away, but too large for things close by: a thing '
+                     f'50 cm ahead at 30° on the scale needs a turn of only '
+                     f'{math.degrees(math.atan2(50 * math.sin(math.radians(30)), 50 * math.cos(math.radians(30)) + ahead)):.0f}°. '
+                     'Turning also swings the camera sideways. `/measure` gives `turn_deg`, the turn that makes the car '
+                     'face a point.')
     focal = ', '.join(f'{round(w / 2 / half)} at {w} px' for w in PHOTO_WIDTHS)
     lines.append(f'- Distance from size: a thing W cm wide that is p pixels wide in the photo is about W × F / p cm '
                  f'away, with F = {focal} photo width. Example: a 6.5 cm wheel 70 px wide in an 800 px photo is about '
@@ -222,8 +246,9 @@ def car_section(car, model=None):
                      'where its sides pass when it drives straight on; anything standing on the floor between them is '
                      'in the way) and floor distances in cm along the right edge: where a thing touches the floor, '
                      'read its distance there (on a glossy floor: where the thing meets its mirror image, not the '
-                     'bottom of the reflection). The camera is so low that the rows crowd towards the horizon: good '
-                     'to about 50 cm, beyond that judge distances by size. Rocking while driving shifts it.')
+                     'bottom of the reflection). The rows crowd towards the horizon: good '
+                     f'to about {100 if height >= 8 else 50} cm, beyond that judge distances by size. Rocking while '
+                     'driving shifts it.')
     if model is None:
         lines.append('- Distance: **not calibrated** (no config `distance`): `cm=`, `/goto`, `/home` and positions '
                      '(`pose`) are not available; judge distances from the photos.')
@@ -1129,6 +1154,9 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
             result['outside_track_cm'] = round(outside, 1)
             result['in_the_way'] = bool(outside < TRACK_MARGIN_CM and (
                 floor['car_height'] is None or result['height_cm'] < floor['car_height'] + 1))
+        if floor is not None:  # the car turns about its middle, the camera is ahead of it
+            across = side + floor['offset']
+            result['turn_deg'] = round(math.degrees(math.atan2(across, distance + floor['ahead'])), 1)
         if x2 is not None and result.get('distance_from') != 'width':
             result['width_cm'] = round(abs(x2 - x) * distance / f, 1)
         return result
@@ -1140,6 +1168,26 @@ def register(app, robot, camera, servo=False, car=None, stuck_change=STUCK_CHANG
         send({'N': 100})
         logger.info('simple api: stop')
         return jsonify({'valid': True})
+
+    @app.route('/camera', methods=['GET', 'POST'])
+    def camera_settings():
+        """Read the camera's picture settings, or change some (kept until this server restarts; for good:
+        config stream.controls)."""
+        changes = {}
+        for var, (low, high) in CAMERA_SETTINGS.items():
+            if request.args.get(var, '') != '':
+                changes[var] = int_arg(var, None, low, high)
+        try:
+            for var, val in changes.items():
+                camera.set_control(var, val)
+            board = camera.settings()
+        except ConnectionError as e:
+            raise Failed(f'camera board: {e}', 503)
+        result = {'valid': True, **{k: board.get(k) for k in CAMERA_SETTINGS}}
+        if changes:
+            result['changed'] = changes
+            logger.info('simple api: camera %s', changes)
+        return jsonify(result)
 
     @app.route('/range')
     def get_range():

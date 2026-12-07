@@ -88,6 +88,8 @@ def main():
             return np.c_[px + p[:, 0] * math.sin(t) + p[:, 1] * math.cos(t),
                          py + p[:, 0] * math.cos(t) - p[:, 1] * math.sin(t)]
         fl, ob = column_scan(d, cam, res)
+        fl[:, 0] += cam.ahead  # camera frame -> the turning axis (where the pose is)
+        ob[:, 0] += cam.ahead
         pts_free.append(world(fl))
         pts_obst.append(world(ob))
         print(f'{run} {n}: scale {res["scale"]:.2f}', flush=True)
